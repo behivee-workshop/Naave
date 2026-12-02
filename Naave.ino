@@ -30,7 +30,7 @@
 #define STARTUP_TEST_CHORD  1     // plays a short chord at boot to check audio
 
 const float ATTACK_SEC    = 0.12f;  // organ "breath" in
-const int   RELEASE_SHIFT = 14;     // 14 ~ 0.75 s tail, 15 ~ 1.5 s
+const int   RELEASE_SHIFT = 14;     // time constant: 14 ~ 0.75 s, 15 ~ 1.5 s (audible tail ~8x that)
 const float CELESTE_CENTS = 4.0f;   // detune of 2nd rank -> slow beating
 const float BEND_RANGE    = 2.0f;   // semitones
 
@@ -57,6 +57,7 @@ int16_t  tables[3][TBL];          // full / reduced / bright-limited (anti-alias
 uint32_t noteInc[128];
 uint8_t  noteTbl[128];
 uint32_t attackStep;
+float    celesteMul;              // 2^(cents/1200), precomputed: powf is far too slow per note/bend
 
 struct Voice {
   uint32_t phase1, phase2;
@@ -165,9 +166,7 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
 
 // ------------------------------ setup helpers ----------------------------
 void buildTables() {
-  const float maxHarmFreq[3] = { 1e9f, 0, 0 };  // unused, see limits below
-  const int   maxN[3] = { 16, 8, 4 };           // harmonics allowed per table
-  (void)maxHarmFreq;
+  const int maxN[3] = { 16, 8, 4 };             // harmonics allowed per table
 
   for (int t = 0; t < 3; t++) {
     float tmp[TBL];
@@ -194,12 +193,13 @@ void buildTables() {
   }
 
   attackStep = (uint32_t)(ENV_MAX / (ATTACK_SEC * SR));
+  celesteMul = powf(2.0f, CELESTE_CENTS / 1200.0f);
 }
 
 void setVoicePitch(Voice& v) {
   float base = noteInc[v.note] * bendFactor;
   v.inc1 = (uint32_t)base;
-  v.inc2 = (uint32_t)(base * powf(2.0f, CELESTE_CENTS / 1200.0f));
+  v.inc2 = (uint32_t)(base * celesteMul);
 }
 
 // ------------------------------ voices -----------------------------------
@@ -284,9 +284,9 @@ void handleMessage(uint8_t status, uint8_t d1, uint8_t d2) {
     case 0xE0: {
       int bend = ((int)d2 << 7 | d1) - 8192;
       bendFactor = powf(2.0f, (bend / 8192.0f) * BEND_RANGE / 12.0f);
-      noInterrupts();
+      // inc1/inc2 are aligned 32-bit -> atomic writes; no noInterrupts(), which
+      // would otherwise stall the audio ISR on every bend message
       for (int i = 0; i < NUM_VOICES; i++) if (voices[i].state) setVoicePitch(voices[i]);
-      interrupts();
       break;
     }
   }
