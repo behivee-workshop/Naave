@@ -4,18 +4,17 @@
   - Audio out : A0 (12-bit DAC), 22.05 kHz, 8-voice polyphony
   - Sound     : additive pipe-organ stops 16' + 8' + 5 1/3' + 4' + 2 2/3' + 2'
                 + mixture, two slightly detuned ranks per note (celeste
-                beating), slow swell attack, long release, built-in reverb
+                beating), slow swell attack, long release. No reverb -- dry
+                mono out, meant to feed external stereo pedals
   - MIDI in   : DIN MIDI on D0/RX (Serial1, 31250 baud) via 6N138 optocoupler
                 or USB serial (set MIDI_FROM_USB 1 and use a serial-MIDI bridge
                 such as Hairless MIDI on the computer)
 
   MIDI implementation (organ style: velocity is ignored on purpose)
     Note On/Off, Pitch Bend (+/-2 semitones)
-    CC1  Mod wheel  -> reverb amount
     CC7  Volume
     CC11 Expression (swell pedal)
     CC64 Sustain
-    CC91 Reverb amount
     CC120/123 All sound/notes off
 
   Listens on MIDI channel 3 only (change MIDI_CHANNEL below; 0 = all channels)
@@ -74,41 +73,8 @@ uint32_t voiceCounter = 0;
 
 volatile int32_t masterVol  = 100;   // CC7
 volatile int32_t expression = 127;   // CC11
-volatile int32_t reverbMix  = 70;    // CC91 / CC1
 bool  sustainOn = false;
 float bendFactor = 1.0f;
-
-// ------------------------------ reverb -----------------------------------
-struct Comb {
-  int16_t* buf; uint16_t len, idx; int32_t filt;
-};
-struct Allpass {
-  int16_t* buf; uint16_t len, idx;
-};
-static int16_t cb1[1999], cb2[2377], cb3[2713], ab1[347], ab2[211];
-Comb    combs[3] = { {cb1, 1999, 0, 0}, {cb2, 2377, 0, 0}, {cb3, 2713, 0, 0} };
-Allpass aps[2]   = { {ab1, 347, 0}, {ab2, 211, 0} };
-const int32_t COMB_FB   = 218;   // /256  -> ~0.85, long cathedral tail
-const int32_t COMB_DAMP = 80;    // /256  lower = darker tail
-
-static inline int16_t clip16(int32_t x) {
-  return x > 32767 ? 32767 : (x < -32768 ? -32768 : (int16_t)x);
-}
-
-static inline int32_t combTick(Comb& c, int32_t in) {
-  int32_t y = c.buf[c.idx];
-  c.filt += ((y - c.filt) * COMB_DAMP) >> 8;
-  c.buf[c.idx] = clip16(in + ((c.filt * COMB_FB) >> 8));
-  if (++c.idx >= c.len) c.idx = 0;
-  return y;
-}
-
-static inline int32_t apTick(Allpass& a, int32_t in) {
-  int32_t b = a.buf[a.idx];
-  a.buf[a.idx] = clip16(in + (b >> 1));
-  if (++a.idx >= a.len) a.idx = 0;
-  return b - in;
-}
 
 // ------------------------------ audio ISR --------------------------------
 static inline int32_t lookup(const int16_t* t, uint32_t p) {
@@ -145,15 +111,7 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
   }
 
   // volume * expression (both 0..127)
-  int32_t dry = (mix * ((masterVol * expression) >> 7)) >> 9;
-
-  // reverb
-  int32_t rin = dry >> 2;
-  int32_t wet = combTick(combs[0], rin) + combTick(combs[1], rin) + combTick(combs[2], rin);
-  wet = apTick(aps[0], wet >> 1);
-  wet = apTick(aps[1], wet);
-
-  int32_t out = dry + ((wet * reverbMix) >> 7);
+  int32_t out = (mix * ((masterVol * expression) >> 7)) >> 9;
 
   // soft clip to 12-bit
   float f = out * (1.0f / 16384.0f);
@@ -273,7 +231,6 @@ void handleMessage(uint8_t status, uint8_t d1, uint8_t d2) {
     case 0x80: noteOff(d1); break;
     case 0xB0:
       switch (d1) {
-        case 1:  case 91: reverbMix = d2; break;
         case 7:  masterVol  = d2; break;
         case 11: expression = d2; break;
         case 64: sustainOn = d2 >= 64; if (!sustainOn) releaseSustained(); break;

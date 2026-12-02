@@ -1,8 +1,10 @@
 # Naave
 
 A cathedral pipe organ that fits on an Arduino UNO R4 Minima. Additive
-synthesis, 8-voice polyphony, built-in reverb, audio straight out of the
-12-bit DAC on **A0**.
+synthesis, 8-voice polyphony, audio straight out of the 12-bit DAC on **A0**.
+
+Output is deliberately **dry mono** — no onboard reverb. The organ is the
+source; space is your pedalboard's job.
 
 Listens on **MIDI channel 3**.
 
@@ -57,15 +59,16 @@ key is either open or shut. Use the swell pedal (CC11) for dynamics.
 
 | CC | Name | Range | Default | Effect |
 |---:|------|-------|--------:|--------|
-| **1** | Mod wheel | 0–127 | 70 | Reverb amount — same target as CC91 |
 | **7** | Channel volume | 0–127 | 100 | Master level |
 | **11** | Expression | 0–127 | 127 | **Swell pedal.** The one to put dynamics on |
 | **64** | Sustain | ≥64 on | off | Holds notes after key release |
-| **91** | Reverb level | 0–127 | 70 | Cathedral tail, dry↔wet mix |
 | **120** | All sound off | — | — | Hard kill, no release tail |
 | **123** | All notes off | — | — | Releases everything normally |
 
 CC7 and CC11 multiply, so a closed swell pedal is silent regardless of CC7.
+
+CC1 and CC91 are unassigned — they used to drive the onboard reverb. Nothing
+listens to them now, so a stray mod wheel is harmless.
 
 ### Other messages
 
@@ -95,8 +98,11 @@ apart for celeste beating:
 | 1′ | 16 | 0.15 |
 
 Three wavetables are built at 16, 8 and 4 harmonics; each note picks the
-brightest one that stays under Nyquist, which is the anti-aliasing. Reverb
-is Schroeder — three damped comb filters into two allpasses.
+brightest one that stays under Nyquist, which is the anti-aliasing.
+
+There is no reverb, chorus or EQ in the signal path. The DAC gets the voice
+sum, a volume scale, and a soft clip — nothing else. Put the organ into your
+stereo chain and let the pedals do the room.
 
 ## Tuning knobs
 
@@ -113,16 +119,13 @@ All at the top of `Naave.ino`:
 | `BEND_RANGE` | `2.0` | Pitch bend, semitones |
 | `H_AMP` | — | Your stop registration. This is the fun one |
 
-`COMB_FB` / `COMB_DAMP` further down set the reverb tail length and
-darkness.
-
 ## Notes and limits
 
 - Release has a ~0.75 s time constant, so a voice stays allocated for
   several seconds after key-up. Fast legato playing on 8 voices will steal
   — it takes the quietest releasing voice first, so it degrades gracefully
   rather than clicking.
-- RAM is 66% full, nearly all of it reverb delay lines. Longer combs mean a
-  longer tail and less headroom.
+- RAM sits at 19% and flash at 18%, so there's plenty of room for more
+  voices or longer wavetables if you want them.
 - Notes above roughly MIDI 105 are above the DAC's usable band and will
   alias. They're also above a real organ's top pipe.
