@@ -11,11 +11,11 @@
                 such as Hairless MIDI on the computer)
 
   MIDI implementation (organ style: velocity is ignored on purpose)
-    Note On/Off, Pitch Bend (+/-2 semitones)
-    CC7  Volume
-    CC11 Expression (swell pedal)
-    CC64 Sustain
-    CC120/123 All sound/notes off
+    Note On/Off                       notes are all it listens to
+    CC120 / CC123 All sound/notes off panic, for stuck notes while testing
+
+  No volume, expression, sustain or bend: level is fixed at MASTER_GAIN.
+  Front-panel pots go on A1..A5 later (A0 is the DAC output).
 
   Listens on MIDI channel 3 only (change MIDI_CHANNEL below; 0 = all channels)
 */
@@ -31,7 +31,11 @@
 const float ATTACK_SEC    = 0.12f;  // organ "breath" in
 const int   RELEASE_SHIFT = 14;     // time constant: 14 ~ 0.75 s, 15 ~ 1.5 s (audible tail ~8x that)
 const float CELESTE_CENTS = 4.0f;   // detune of 2nd rank -> slow beating
-const float BEND_RANGE    = 2.0f;   // semitones
+
+// Fixed output level, /512. 99 == the old CC7=100 with the swell pedal wide
+// open. Big chords clip the soft limiter here; drop toward 48 for clean
+// 8-voice headroom, raise for more grit. This is the future A1 pot.
+const int32_t MASTER_GAIN = 99;
 
 // Stop levels (harmonic numbers relative to the 16' sub-octave)
 //                        16'   8'   5 1/3'  4'   2 2/3'  2'   1 3/5' 1 1/3'  1'
@@ -53,10 +57,9 @@ const uint32_t ENV_MAX    = 1UL << 24;
 const uint32_t ENV_OFF    = 1UL << 12;
 
 int16_t  tables[3][TBL];          // full / reduced / bright-limited (anti-alias)
-uint32_t noteInc[128];
+uint32_t noteInc1[128], noteInc2[128];   // the two detuned ranks, precomputed
 uint8_t  noteTbl[128];
 uint32_t attackStep;
-float    celesteMul;              // 2^(cents/1200), precomputed: powf is far too slow per note/bend
 
 struct Voice {
   uint32_t phase1, phase2;
@@ -65,16 +68,10 @@ struct Voice {
   volatile uint8_t  state;        // 0 idle, 1 on, 2 release
   const int16_t* tbl;
   uint8_t  note;
-  bool     held, sustained;
   uint32_t age;
 };
 Voice voices[NUM_VOICES];
 uint32_t voiceCounter = 0;
-
-volatile int32_t masterVol  = 100;   // CC7
-volatile int32_t expression = 127;   // CC11
-bool  sustainOn = false;
-float bendFactor = 1.0f;
 
 // ------------------------------ audio ISR --------------------------------
 static inline int32_t lookup(const int16_t* t, uint32_t p) {
@@ -110,8 +107,7 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
     mix += (s * (int32_t)(e >> 16)) >> 8;                           // env 0..256
   }
 
-  // volume * expression (both 0..127)
-  int32_t out = (mix * ((masterVol * expression) >> 7)) >> 9;
+  int32_t out = (mix * MASTER_GAIN) >> 9;
 
   // soft clip to 12-bit
   float f = out * (1.0f / 16384.0f);
@@ -140,10 +136,13 @@ void buildTables() {
     for (int i = 0; i < TBL; i++) tables[t][i] = (int16_t)(tmp[i] / peak * 16000.0f);
   }
 
+  const float celesteMul = powf(2.0f, CELESTE_CENTS / 1200.0f);
+
   for (int n = 0; n < 128; n++) {
     float f    = 440.0f * powf(2.0f, (n - 69) / 12.0f);
     float fsub = f * 0.5f;                       // table fundamental = 16' pitch
-    noteInc[n] = (uint32_t)(fsub * 4294967296.0f / SR);
+    noteInc1[n] = (uint32_t)(fsub * 4294967296.0f / SR);
+    noteInc2[n] = (uint32_t)(fsub * celesteMul * 4294967296.0f / SR);
     float nyq  = SR * 0.45f;
     if      (fsub * 16 < nyq) noteTbl[n] = 0;
     else if (fsub * 8  < nyq) noteTbl[n] = 1;
@@ -151,13 +150,6 @@ void buildTables() {
   }
 
   attackStep = (uint32_t)(ENV_MAX / (ATTACK_SEC * SR));
-  celesteMul = powf(2.0f, CELESTE_CENTS / 1200.0f);
-}
-
-void setVoicePitch(Voice& v) {
-  float base = noteInc[v.note] * bendFactor;
-  v.inc1 = (uint32_t)base;
-  v.inc2 = (uint32_t)(base * celesteMul);
 }
 
 // ------------------------------ voices -----------------------------------
@@ -184,34 +176,22 @@ void noteOn(uint8_t note) {
   bool fresh = (v.state == 0) || (v.note != note);
   v.note = note;
   v.tbl  = tables[noteTbl[note]];
-  setVoicePitch(v);
+  v.inc1 = noteInc1[note];
+  v.inc2 = noteInc2[note];
   if (fresh) { v.phase1 = 0; v.phase2 = 0x40000000; v.env = 0; }
-  v.held = true; v.sustained = false;
   v.age = ++voiceCounter;
   v.state = 1;
   interrupts();
 }
 
 void noteOff(uint8_t note) {
-  for (int i = 0; i < NUM_VOICES; i++) {
-    Voice& v = voices[i];
-    if (v.state == 1 && v.note == note && v.held) {
-      v.held = false;
-      if (sustainOn) v.sustained = true;
-      else v.state = 2;
-    }
-  }
-}
-
-void releaseSustained() {
   for (int i = 0; i < NUM_VOICES; i++)
-    if (voices[i].sustained && !voices[i].held) { voices[i].sustained = false; voices[i].state = 2; }
+    if (voices[i].state == 1 && voices[i].note == note) voices[i].state = 2;
 }
 
 void allOff(bool hard) {
   noInterrupts();
   for (int i = 0; i < NUM_VOICES; i++) {
-    voices[i].held = voices[i].sustained = false;
     if (hard) { voices[i].state = 0; voices[i].env = 0; }
     else if (voices[i].state) voices[i].state = 2;
   }
@@ -229,23 +209,10 @@ void handleMessage(uint8_t status, uint8_t d1, uint8_t d2) {
   switch (type) {
     case 0x90: if (d2) { noteOn(d1); break; }   // vel 0 = note off -> fall through
     case 0x80: noteOff(d1); break;
-    case 0xB0:
-      switch (d1) {
-        case 7:  masterVol  = d2; break;
-        case 11: expression = d2; break;
-        case 64: sustainOn = d2 >= 64; if (!sustainOn) releaseSustained(); break;
-        case 120: allOff(true);  break;
-        case 123: allOff(false); break;
-      }
+    case 0xB0:                                  // panic only
+      if (d1 == 120) allOff(true);
+      else if (d1 == 123) allOff(false);
       break;
-    case 0xE0: {
-      int bend = ((int)d2 << 7 | d1) - 8192;
-      bendFactor = powf(2.0f, (bend / 8192.0f) * BEND_RANGE / 12.0f);
-      // inc1/inc2 are aligned 32-bit -> atomic writes; no noInterrupts(), which
-      // would otherwise stall the audio ISR on every bend message
-      for (int i = 0; i < NUM_VOICES; i++) if (voices[i].state) setVoicePitch(voices[i]);
-      break;
-    }
   }
 }
 

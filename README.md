@@ -52,33 +52,41 @@ audio path works before you go hunting for MIDI problems. Set
 
 ## MIDI implementation
 
-**Velocity is ignored on purpose.** A pipe organ has no touch dynamics — a
-key is either open or shut. Use the swell pedal (CC11) for dynamics.
+**Notes only.** No volume, expression, sustain or pitch bend — output level is
+fixed at `MASTER_GAIN`. Front-panel pots and switches will take over those
+jobs; see [Planned controls](#planned-controls).
 
-### Continuous controllers
-
-| CC | Name | Range | Default | Effect |
-|---:|------|-------|--------:|--------|
-| **7** | Channel volume | 0–127 | 100 | Master level |
-| **11** | Expression | 0–127 | 127 | **Swell pedal.** The one to put dynamics on |
-| **64** | Sustain | ≥64 on | off | Holds notes after key release |
-| **120** | All sound off | — | — | Hard kill, no release tail |
-| **123** | All notes off | — | — | Releases everything normally |
-
-CC7 and CC11 multiply, so a closed swell pedal is silent regardless of CC7.
-
-CC1 and CC91 are unassigned — they used to drive the onboard reverb. Nothing
-listens to them now, so a stray mod wheel is harmless.
-
-### Other messages
+**Velocity is ignored on purpose.** A pipe organ has no touch dynamics — a key
+is either open or shut.
 
 | Message | Behaviour |
 |---|---|
 | Note On / Note Off | Velocity ignored; Note On with velocity 0 is a Note Off |
-| Pitch Bend | ±2 semitones (`BEND_RANGE`), applied to both ranks |
-| Program Change, Aftertouch | Parsed and discarded |
-| SysEx, System Common | Skipped |
-| Clock, Start/Stop (0xF8+) | Ignored |
+| CC120 / CC123 | All sound / all notes off — panic for a stuck note |
+| Everything else | Parsed to keep the byte stream in sync, then discarded |
+
+CC120/123 is the one controller kept: yank a MIDI cable mid-chord and you get
+a drone until power-cycle, which gets old fast on the bench.
+
+## Planned controls
+
+**A0 is the DAC output**, so the analog inputs free for a front panel are
+**A1–A5** (five pots), plus any digital pin for toggles. Nothing is wired yet.
+
+Natural first assignments, in rough order of how much they change the sound:
+
+| Input | Target | Why |
+|---|---|---|
+| Pot | `MASTER_GAIN` | Level, and how hard the limiter is driven |
+| Pot | `ATTACK_SEC` | Fast chiff ↔ slow Zimmer swell. The big one |
+| Pot | `RELEASE_SHIFT` | Dry room ↔ long cathedral tail |
+| Pot | `CELESTE_CENTS` | Still ↔ heavy beating |
+| Toggles | `H_AMP[]` entries | Real drawstops: each switch adds or mutes a rank |
+
+Read pots in `loop()`, not the ISR, and smooth them — a raw `analogRead()`
+jitters by a count or two, which on `CELESTE_CENTS` is audible as wobble.
+Recompute the wavetables only when a stop toggle actually changes, never per
+loop: `buildTables()` runs ~2300 `sinf()` calls and will stall the audio.
 
 ## The sound
 
@@ -116,7 +124,7 @@ All at the top of `Naave.ino`:
 | `ATTACK_SEC` | `0.12` | Wind rising in the pipe |
 | `RELEASE_SHIFT` | `14` | Release time constant; `15` doubles it |
 | `CELESTE_CENTS` | `4.0` | Rank detune. `0` = dead still, `>8` = seasick |
-| `BEND_RANGE` | `2.0` | Pitch bend, semitones |
+| `MASTER_GAIN` | `99` | Output level, /512. Lower for clean chord headroom |
 | `H_AMP` | — | Your stop registration. This is the fun one |
 
 ## Notes and limits
@@ -125,7 +133,7 @@ All at the top of `Naave.ino`:
   several seconds after key-up. Fast legato playing on 8 voices will steal
   — it takes the quietest releasing voice first, so it degrades gracefully
   rather than clicking.
-- RAM sits at 19% and flash at 18%, so there's plenty of room for more
+- RAM sits at 21% and flash at 18%, so there's plenty of room for more
   voices or longer wavetables if you want them.
 - Notes above roughly MIDI 105 are above the DAC's usable band and will
   alias. They're also above a real organ's top pipe.
