@@ -42,8 +42,19 @@ A0 ──────[===]───┬─────┤├─────┬─
 | `C2` | 10 µF | blocks the DC offset; **+ toward A0** if electrolytic |
 | `R2` | 100 kΩ | bleeds the output to 0 V, so plugging in doesn't pop |
 
-**Tip and ring both get the signal.** The organ is mono and the jack is
-stereo; wire only one and half your rig is silent.
+**Tip and ring both get the signal** — but only tie the ring if the cable will
+always be stereo. A **mono (TS) plug in a stereo jack grounds the ring**,
+because the plug's sleeve covers both the ring and sleeve contacts. With
+signal on the ring, a mono cable shorts the output to ground and gives you
+perfect silence. If a mono cable might ever go in, leave the ring unconnected.
+
+**Most of this is optional.** `A0` straight to a jack sounds fine, because
+nearly every audio input has its own coupling cap and blocks the DC offset for
+you. The one part worth insisting on is **R1**: `A0` is an analog output with
+no promised short-circuit protection, and plugging a jack in routinely shorts
+contacts as the plug slides home. R1 turns that into 2.5 mA. `C2` is insurance
+for a DC-coupled destination, `C1` removes hash above hearing, and `R2` only
+exists to drain `C2`. A defensible minimum is one resistor.
 
 `C1` is the one part you can skip — it only smooths the 22 kHz staircase,
 which is above hearing. It's the **R×C product** that sets the corner, so any
