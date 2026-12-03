@@ -30,7 +30,7 @@ both:
         R1 1k        C2 10µF
 A0 ──────[===]───┬─────┤├─────┬──── TIP  ─┐ tie together:
                  │   (+ to A0)│           │ mono source,
-               C1 15nF       R2 100k      │ stereo jack
+            C1 10nF (103)    R2 100k      │ stereo jack
                  │            │     └──── RING ─┘
                 GND ──────────┴────────── SLEEVE
 ```
@@ -38,7 +38,7 @@ A0 ──────[===]───┬─────┤├─────┬─
 | | | |
 |---|---|---|
 | `R1` | 1 kΩ | sets the filter corner with C1, limits current on a short |
-| `C1` | 10–15 nF | reconstruction lowpass — smooths the 22 kHz staircase. **Optional** |
+| `C1` | 10 nF | marked **`103`**. Reconstruction lowpass, ~16 kHz. **Optional** |
 | `C2` | 10 µF | blocks the DC offset; **+ toward A0** if electrolytic |
 | `R2` | 100 kΩ | bleeds the output to 0 V, so plugging in doesn't pop |
 
@@ -47,10 +47,13 @@ stereo; wire only one and half your rig is silent.
 
 `C1` is the one part you can skip — it only smooths the 22 kHz staircase,
 which is above hearing. It's the **R×C product** that sets the corner, so any
-cap works if `R1` moves with it: 10 nF/1 kΩ (15.9 kHz, and the best of the
-common values — the wavetables already cap content near 10 kHz, so a gentler
-filter costs nothing), 22 nF/680 Ω, 47 nF/330 Ω, 100 nF/150 Ω. Don't take `R1`
-below ~100 Ω; it's also the short protection.
+cap works if `R1` moves with it: 22 nF (`223`)/680 Ω, 47 nF (`473`)/330 Ω,
+100 nF (`104`)/150 Ω. Don't take `R1` below ~100 Ω; it's also the short
+protection.
+
+Ceramic codes: two figures then a zero count, in picofarads — so `103` is
+10,000 pF = 10 nF. Watch for **`104`, which is 100 nF, not 10**: one digit
+apart, and it corners at 1.6 kHz and buries the organ.
 
 `C2` also sets a highpass against whatever you plug into, and that matters
 here: the lowest note is MIDI 33, whose 16′ rank is an octave below at
