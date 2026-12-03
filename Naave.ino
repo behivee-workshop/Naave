@@ -22,11 +22,10 @@
     A3  TREMULANT   amplitude LFO on the organ layer, off .. deep
     A4  CELESTE     organ/pad detune, still .. wide (silent with pad off)
     A5  VOLUME      clean master for the whole instrument
-    D2  PAD         toggle: swell layer on/off     (open = HIGH = on)
-    D3  DRIVE       toggle: push the soft clipper  (open = HIGH = off)
+    D8  PAD         toggle: swell layer on/off     (open = HIGH = on)
 
-  Both toggles are wired so an unconnected pin gives the designed sound:
-  pad on, drive off. Listens on MIDI channel 3 (MIDI_CHANNEL, 0 = omni).
+  The toggle is wired so an unconnected pin leaves the pad on, i.e. the
+  designed sound. Listens on MIDI channel 3 (MIDI_CHANNEL, 0 = omni).
 */
 
 #include <Arduino.h>
@@ -69,10 +68,6 @@ const float CELESTE_MAX_CENTS = 12.0f;
 // --- A5: master ---
 const int32_t VOL_MAX = 130;            // /512
 
-// --- D3: drive ---
-const float DRIVE_PREGAIN = 3.2f;       // extra signal pushed into the clipper
-const float DRIVE_MAKEUP  = 0.55f;      // pulled back after, so it is tone not level
-
 // --- pad layer, code constants (the panel only switches it on and off) ---
 const float PAD_ATTACK_SEC  = 3.0f;    // the swell
 const float PAD_RELEASE_SEC = 1.5f;    // time constant, outlives the organ tail
@@ -87,8 +82,7 @@ const float   PAD_AMP[]   = { 1.00, 0.70, 0.05,  0.18, 0.04,  0.05, 0.00,  0.00,
 const int     NUM_H       = sizeof(H_NUM);
 
 const uint8_t  POT_PIN[5]   = { A1, A2, A3, A4, A5 };
-const uint8_t  PIN_SW_PAD   = 2;
-const uint8_t  PIN_SW_DRIVE = 3;
+const uint8_t  PIN_SW_PAD   = 8;   // pad toggle: as wired
 const int32_t  POT_DEADBAND = 4;        // ADC counts; below this, ignore movement
 const uint32_t SW_DEBOUNCE_MS = 25;
 // -------------------------------------------------------------------------
@@ -132,9 +126,6 @@ volatile uint32_t releaseK  = 0;
 volatile int32_t  lpK       = 65536;    // 65536 == filter wide open
 volatile int32_t  tremDepth = 0;
 volatile int32_t  masterVol = DEF_VOLUME;
-volatile float    clipIn    = 1.0f / 16384.0f;
-volatile float    clipOut   = 3071.0f;
-float clipInTarget = 1.0f / 16384.0f, clipOutTarget = 3071.0f;
 
 bool padOn = true;
 
@@ -143,7 +134,7 @@ Pot pots[5];
 uint8_t potTurn = 0;
 
 struct Toggle { uint8_t pin; bool committed, pending; uint32_t since; };
-Toggle swPad, swDrive;
+Toggle swPad;
 
 // ISR-only state
 int32_t  lpState  = 0;
@@ -198,12 +189,12 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
   // --- A2 brightness: organ layer only ---
   lpState += (int32_t)(((int64_t)(mixA - lpState) * lpK) >> 16);
 
-  // --- A5 master, then the clipper (D3 sets how hard it is driven) ---
+  // --- A5 master, then soft clip to 12-bit ---
   int32_t out = ((lpState + mixB) * masterVol) >> 9;
 
-  float f = out * clipIn;
+  float f = out * (1.0f / 16384.0f);
   if (f > 1.0f) f = 1.0f; else if (f < -1.0f) f = -1.0f;
-  int32_t y = 2048 + (int32_t)(clipOut * (f - f * f * f * (1.0f / 3.0f)));
+  int32_t y = 2048 + (int32_t)(3071.0f * (f - f * f * f * (1.0f / 3.0f)));
   if (y < 0) y = 0; else if (y > 4095) y = 4095;
 
   R_DAC->DADR[0] = (uint16_t)y;
@@ -285,11 +276,6 @@ void setPad(bool on) {                           // D2
   if (!on) for (int i = 0; i < NUM_VOICES; i++) voices[i].padHeld = false;
 }
 
-void setDrive(bool on) {                         // D3
-  clipInTarget  = (on ? DRIVE_PREGAIN : 1.0f) / 16384.0f;
-  clipOutTarget = 3071.0f * (on ? DRIVE_MAKEUP : 1.0f);
-}
-
 void applyDefaults() {
   attackStep = (uint32_t)(ENV_MAX / (DEF_ATTACK_SEC * SR));
   releaseK   = envRateK(DEF_RELEASE_SEC, SR);
@@ -297,8 +283,6 @@ void applyDefaults() {
   tremDepth  = 0;
   masterVol  = DEF_VOLUME;
   setCelesteCents(DEF_CELESTE_CENTS);
-  setDrive(false);
-  clipIn = clipInTarget; clipOut = clipOutTarget;
 }
 
 // ------------------------------ panel ------------------------------------
@@ -346,13 +330,9 @@ bool pollToggle(Toggle& t, uint32_t now) {
 
 void initToggles() {
   pinMode(PIN_SW_PAD, INPUT_PULLUP);
-  pinMode(PIN_SW_DRIVE, INPUT_PULLUP);
   bool p = digitalRead(PIN_SW_PAD) == HIGH;      // HIGH (open) = pad on
-  bool d = digitalRead(PIN_SW_DRIVE) == HIGH;    // HIGH (open) = drive off
-  swPad   = { PIN_SW_PAD,   p, p, 0 };
-  swDrive = { PIN_SW_DRIVE, d, d, 0 };
+  swPad = { PIN_SW_PAD, p, p, 0 };
   setPad(p);
-  setDrive(!d);
 }
 
 // ------------------------------ voices -----------------------------------
@@ -490,19 +470,9 @@ void loop() {
 
   uint32_t now = millis();
 
-  if (pollToggle(swPad, now))   setPad(swPad.committed);       // HIGH = on
-  if (pollToggle(swDrive, now)) setDrive(!swDrive.committed);  // HIGH = off
+  if (pollToggle(swPad, now)) setPad(swPad.committed);         // HIGH = on
 
 #if PANEL_WIRED
   pollPots();
 #endif
-
-  // Ease the clipper between clean and driven. Stepping it in one sample is a
-  // discontinuity on the output; ~8 ms of glide is inaudible and click-free.
-  static uint32_t lastGlide = 0;
-  if (now != lastGlide) {
-    lastGlide = now;
-    clipIn  += (clipInTarget  - clipIn)  * 0.12f;
-    clipOut += (clipOutTarget - clipOut) * 0.12f;
-  }
 }

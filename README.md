@@ -61,7 +61,7 @@ purpose — a pipe organ key is either open or shut.
 
 ## Front panel
 
-Five linear pots and two latching toggles. **Nothing is read until you set
+Five linear pots and one latching toggle. **Nothing is read until you set
 `PANEL_WIRED 1`** — a floating analog pin reads drifting noise, which would
 wander the sound on its own. With it at `0` the `DEF_*` constants are the whole
 patch, and the sketch sounds exactly as it did before the panel existed.
@@ -73,14 +73,13 @@ patch, and the sketch sounds exactly as it did before the panel existed.
 | `A3` | Tremulant | off ↔ deep | organ only — 5.5 Hz LFO |
 | `A4` | Celeste | still ↔ wide | organ/pad detune, 0–12 cents |
 | `A5` | Volume | low ↔ full | clean master, whole instrument |
-| `D2` | Pad | up = on | the swell layer |
-| `D3` | Drive | up = on | pushes the soft clipper |
+| `D8` | Pad | up = on | the swell layer |
 
-Pots sit across the 5 V rail, wiper to the pin. The toggles need no external
-parts — `INPUT_PULLUP` holds each pin high until the switch pulls it to ground.
+Pots sit across the 5 V rail, wiper to the pin. The toggle needs no external
+parts — `INPUT_PULLUP` holds the pin high until the switch pulls it to ground.
 
-Both toggles are wired so **an unconnected pin gives the designed sound**: pad
-on, drive off. A broken wire fails toward the patch, not away from it.
+It is wired so **an unconnected pin leaves the pad on** — the designed sound.
+A broken wire fails toward the patch, not away from it.
 
 ### A1 — one knob, attack and release
 
@@ -126,15 +125,14 @@ the times above come in well under τ·ln(4096).
 - Volume and tremulant are squared, attack and release exponential — a linear
   pot on a linear parameter puts everything useful in one end of the travel.
 - `buildTables()` is never called from a knob: ~14,000 `sinf()` calls, boot only.
-- `D0`/`D1` are MIDI, `A0` is the DAC. Anything you add starts at `D4`.
+- `D0`/`D1` are MIDI, `A0` is the DAC. Anything you add avoids those three.
 
-### Neither switch mutes anything
+### The switch never mutes
 
 Zeroing a signal when a switch flips is a step straight into the DAC, and it
-clicks. `D2` clears `padHeld`, which lets the pad **release** under notes you
+clicks. `D8` clears `padHeld`, which lets the pad **release** under notes you
 are already holding while the organ plays on — a performance move, using the
-release path that already exists. `D3` glides its two clipper factors over
-~8 ms instead of swapping them on one sample. Both debounce for 25 ms.
+release path that already exists. Debounced 25 ms.
 
 ## The sound## The sound
 
@@ -198,8 +196,6 @@ All at the top of `Naave.ino`:
 | `PAD_ATTACK_SEC` | `3.0` | **The swell.** 2–5 s is the useful range |
 | `PAD_RELEASE_SEC` | `1.5` | Pad release constant |
 | `PAD_LEVEL` | `0.8` | Pad level against the organ. `0` disables the layer |
-| `DRIVE_PREGAIN` | `3.2` | How hard `D3` pushes the clipper |
-| `DRIVE_MAKEUP` | `0.55` | Level pulled back after, so drive is tone not volume |
 | `CELESTE_CENTS` | `4.0` | Rank detune. `0` = dead still, `>8` = seasick |
 | `MASTER_GAIN` | `99` | Output level, /512. Lower for clean chord headroom |
 | `ORGAN_AMP` | — | Organ stops. Zero the last three for a darker, filmic tone |
