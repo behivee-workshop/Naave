@@ -55,51 +55,95 @@ path are alive, before you go hunting for MIDI problems. Set
 
 ## MIDI implementation
 
-**Notes only.** No volume, expression, sustain or pitch bend — output level is
-fixed at `MASTER_GAIN`. Front-panel pots and switches will take over those
-jobs; see [Planned controls](#planned-controls).
+**Notes only.** CC120/CC123 panic for a stuck note; everything else is parsed
+to keep the byte stream in sync, then discarded. Velocity is ignored on
+purpose — a pipe organ key is either open or shut.
 
-**Velocity is ignored on purpose.** A pipe organ has no touch dynamics — a key
-is either open or shut.
+## Front panel
 
-| Message | Behaviour |
-|---|---|
-| Note On / Note Off | Velocity ignored; Note On with velocity 0 is a Note Off |
-| CC120 / CC123 | All sound / all notes off — panic for a stuck note |
-| Everything else | Parsed to keep the byte stream in sync, then discarded |
+Five linear pots and two latching toggles. **Nothing is read until you set
+`PANEL_WIRED 1`** — a floating analog pin reads drifting noise, which would
+wander the sound on its own. With it at `0` the `DEF_*` constants are the whole
+patch, and the sketch sounds exactly as it did before the panel existed.
 
-CC120/123 is the one controller kept: yank a MIDI cable mid-chord and you get
-a drone until power-cycle, which gets old fast on the bench.
+| Pin | Control | Sweep | Acts on |
+|---|---|---|---|
+| `A1` | Envelope | snap ↔ swell | organ attack + release together |
+| `A2` | Brightness | dark ↔ bright | organ only — lowpass |
+| `A3` | Tremulant | off ↔ deep | organ only — 5.5 Hz LFO |
+| `A4` | Celeste | still ↔ wide | organ/pad detune, 0–12 cents |
+| `A5` | Volume | low ↔ full | clean master, whole instrument |
+| `D2` | Pad | up = on | the swell layer |
+| `D3` | Drive | up = on | pushes the soft clipper |
 
-## Planned controls
+Pots sit across the 5 V rail, wiper to the pin. The toggles need no external
+parts — `INPUT_PULLUP` holds each pin high until the switch pulls it to ground.
 
-**A0 is the DAC output**, so the analog inputs free for a front panel are
-**A1–A5** (five pots), plus any digital pin for toggles. Nothing is wired yet.
+Both toggles are wired so **an unconnected pin gives the designed sound**: pad
+on, drive off. A broken wire fails toward the patch, not away from it.
 
-Natural first assignments, in rough order of how much they change the sound:
+### A1 — one knob, attack and release
 
-| Input | Target | Why |
-|---|---|---|
-| Pot | `MASTER_GAIN` | Level, and how hard the limiter is driven |
-| Pot | `PAD_ATTACK_SEC` | Swell speed. The big one |
-| Pot | `PAD_LEVEL` | Blend: pure organ ↔ organ buried in pad |
-| Pot | `RELEASE_SHIFT` | Dry room ↔ long cathedral tail |
-| Pot | `CELESTE_CENTS` | Still ↔ heavy beating |
-| Toggles | `ORGAN_AMP[]` entries | Real drawstops: each switch adds or mutes a rank |
+Measured, not estimated (`test/env_test.cpp` walks the real envelope):
 
-Read pots in `loop()`, not the ISR, and smooth them — a raw `analogRead()`
-jitters by a count or two, which on `CELESTE_CENTS` is audible as wobble.
-Recompute the wavetables only when a stop toggle actually changes, never per
-loop: `buildTables()` runs ~2300 `sinf()` calls and will stall the audio.
+| A1 | Attack | Release τ | Voice freed after |
+|---:|---:|---:|---:|
+| 0% | 5 ms | 0.10 s | 0.8 s |
+| 25% | 22 ms | 0.27 s | 2.1 s |
+| 50% | 0.10 s | 0.71 s | 5.2 s |
+| 75% | 0.45 s | 1.88 s | 12.2 s |
+| 100% | 2.0 s | 5.0 s | 27.8 s |
 
-## The sound
+Both curves are exponential across the sweep, so the knob feels even under the
+hand. **Centre lands on the sketch's own defaults**, which is a useful place
+for it to be.
+
+The right-hand column is the catch. A voice is only freed once both its
+envelopes die, so at the top of the sweep a note ties up a voice for nearly
+half a minute and eight voices are gone after two chords. `A1_REL_MAX` is one
+number — trim it by ear.
+
+### Why the release stopped being a shift
+
+`e -= (e >> RELEASE_SHIFT) + 1` is an integer shift, so a knob driving it would
+only have about eight settings, each a doubling of the last, and you would feel
+it clunk between them. `env.h` replaces it with `e -= (e * k >> 32) + 1`, one
+`UMULL` the core does in a single cycle. The step is always ≥ 1 and ≤ e, so an
+envelope can neither stall short of zero nor wrap into a stuck note at full
+volume — `test/env_test.cpp` asserts both on every step of every release the
+sweep can ask for.
+
+The `+ 1` also makes the far tail linear rather than asymptotic, which is why
+the times above come in well under τ·ln(4096).
+
+### Reading the panel
+
+- All pot maths lives in `loop()`. The ISR reads finished integers — no
+  `analogRead`, no float, no table work.
+- Smoothed with an exponential average, then a 4-count deadband, so ADC jitter
+  never reaches the audio. On `A4` especially, raw noise is audible as a wobble.
+- One pot per pass through `loop()`, round-robin, to keep MIDI latency flat.
+- Volume and tremulant are squared, attack and release exponential — a linear
+  pot on a linear parameter puts everything useful in one end of the travel.
+- `buildTables()` is never called from a knob: ~14,000 `sinf()` calls, boot only.
+- `D0`/`D1` are MIDI, `A0` is the DAC. Anything you add starts at `D4`.
+
+### Neither switch mutes anything
+
+Zeroing a signal when a switch flips is a step straight into the DAC, and it
+clicks. `D2` clears `padHeld`, which lets the pad **release** under notes you
+are already holding while the organ plays on — a performance move, using the
+release path that already exists. `D3` glides its two clipper factors over
+~8 ms instead of swapping them on one sample. Both debounce for 25 ms.
+
+## The sound## The sound
 
 Two layers per note, each its own wavetable and its own envelope:
 
 | | Organ (on top) | Pad (underneath) |
 |---|---|---|
-| Attack | 0.12 s — a pipe chiffing | **3 s** — the swell |
-| Release constant | 0.75 s | 1.5 s |
+| Attack | 0.12 s, or `A1` | **3 s** — the swell |
+| Release constant | 0.75 s, or `A1` | 1.5 s |
 | Registration | full, 16′ through 1′ mixture | dark, mostly 16′ + 8′ |
 | Level | 1.0 | 0.8 |
 
@@ -147,11 +191,15 @@ All at the top of `Naave.ino`:
 | `MIDI_CHANNEL` | `3` | `0` = omni, `1`–`16` = one channel |
 | `MIDI_FROM_USB` | `0` | `1` = take MIDI off USB serial instead of D0 |
 | `STARTUP_TEST_CHORD` | `1` | Boot chord |
-| `ATTACK_SEC` | `0.12` | Organ attack. Wind rising in the pipe |
-| `RELEASE_SHIFT` | `14` | Organ release constant; `15` doubles it |
+| `PANEL_WIRED` | `0` | Set `1` once the pots are on `A1`–`A5` |
+| `DEF_ATTACK_SEC` | `0.12` | Organ attack with no panel attached |
+| `DEF_RELEASE_SEC` | `0.75` | Organ release constant, no panel |
+| `A1_REL_MAX` | `5.0` | Longest release the knob can reach. Trim by ear |
 | `PAD_ATTACK_SEC` | `3.0` | **The swell.** 2–5 s is the useful range |
-| `PAD_RELEASE_SHIFT` | `15` | Pad release constant. `16` is lusher but voice-hungry |
+| `PAD_RELEASE_SEC` | `1.5` | Pad release constant |
 | `PAD_LEVEL` | `0.8` | Pad level against the organ. `0` disables the layer |
+| `DRIVE_PREGAIN` | `3.2` | How hard `D3` pushes the clipper |
+| `DRIVE_MAKEUP` | `0.55` | Level pulled back after, so drive is tone not volume |
 | `CELESTE_CENTS` | `4.0` | Rank detune. `0` = dead still, `>8` = seasick |
 | `MASTER_GAIN` | `99` | Output level, /512. Lower for clean chord headroom |
 | `ORGAN_AMP` | — | Organ stops. Zero the last three for a darker, filmic tone |
@@ -159,15 +207,15 @@ All at the top of `Naave.ino`:
 
 ## Notes and limits
 
-- **The pad is what limits polyphony.** A voice is only freed once *both* its
-  envelopes die, so it stays allocated roughly 12 s after key-up. On slow
+- **Release is what limits polyphony.** A voice is only freed once *both* its
+  envelopes die — 5.2 s at the sketch's defaults, 27.8 s at the top of `A1`. On slow
   chords — what this patch is for — 8 voices is plenty. Play fast and it will
   steal, taking the quietest releasing voice (judged on organ + pad together)
   so it degrades gracefully instead of clicking. Shorten
   `PAD_RELEASE_SHIFT` if you want the voices back sooner.
 - Repeating a note that is still sounding keeps both envelopes where they
   are, so a legato repeat does not restart the swell from silence.
-- RAM sits at 26% and flash at 18%, so there's plenty of room for more
+- RAM sits at 26% and flash at 19%, so there's plenty of room for more
   voices or longer wavetables if you want them.
 - Notes above roughly MIDI 105 are above the DAC's usable band and will
   alias. They're also above a real organ's top pipe.
