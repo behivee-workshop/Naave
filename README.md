@@ -15,22 +15,49 @@ Listens on **MIDI channel 3**.
 | | |
 |---|---|
 | Board | Arduino UNO R4 Minima (Renesas RA4M1) |
-| Audio out | **A0** (12-bit DAC) → RC filter → amp or powered speaker |
+| Audio out | **A0** (12-bit DAC) → RC filter + DC block → line input |
 | MIDI in | **D0 / RX** (`Serial1`, 31250 baud) via a 6N138 optocoupler |
 | Sample rate | 22.05 kHz, hardware timer ISR |
 | Polyphony | 8 voices |
 
-Audio out is a 0–3.3 V DAC pin, not line level. The minimum usable output
-stage is a series 1 kΩ with a 100 nF to ground (rolls off the DAC steps),
-then a 10 µF into your amp to block the 1.65 V DC offset.
+### Audio out
+
+The DAC idles at mid-scale, so `A0` carries a large DC offset — roughly 2.5 V
+on this board — and it can only source a few milliamps. Four parts deal with
+both:
 
 ```
-A0 ──[1k]──┬──)(──> amp
-           │  10µF
-         100nF
-           │
-          GND
+        R1 1k        C2 10µF
+A0 ──────[===]───┬─────┤├─────┬──── TIP  ─┐ tie together:
+                 │   (+ to A0)│           │ mono source,
+               C1 15nF       R2 100k      │ stereo jack
+                 │            │     └──── RING ─┘
+                GND ──────────┴────────── SLEEVE
 ```
+
+| | | |
+|---|---|---|
+| `R1` | 1 kΩ | sets the filter corner with C1, limits current on a short |
+| `C1` | 15 nF | reconstruction lowpass, ~10 kHz — smooths the 22 kHz staircase |
+| `C2` | 10 µF | blocks the DC offset; **+ toward A0** if electrolytic |
+| `R2` | 100 kΩ | bleeds the output to 0 V, so plugging in doesn't pop |
+
+**Tip and ring both get the signal.** The organ is mono and the jack is
+stereo; wire only one and half your rig is silent.
+
+`C2` also sets a highpass against whatever you plug into, and that matters
+here: the lowest note is MIDI 33, whose 16′ rank is an octave below at
+**27.5 Hz**. 10 µF into a 10 kΩ input corners at 1.6 Hz, safely clear. At
+1 µF you start losing pedal notes; at 100 nF the bottom octave is gone.
+
+**It's hot.** Expect a couple of volts peak to peak — fine for a line input,
+far too much for a guitar pedal. Use `A5` to set a level the pedal stays clean
+at, or swap `R2` for a 10 kΩ log pot (wiper to tip) to fix it in hardware.
+
+Never connect a speaker or headphones directly: 4–32 Ω across a DAC pin is
+close to a short. It needs a high-impedance load — powered speaker, interface,
+pedal, mixer, amp. For a passive speaker, put a small class-D board (PAM8403
+or similar) after this stage.
 
 ### MIDI input
 
