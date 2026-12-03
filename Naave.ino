@@ -16,7 +16,7 @@
     Note On/Off                       notes are all it listens to
     CC120 / CC123 All sound/notes off panic, for stuck notes while testing
 
-  FRONT PANEL -- see PANEL_WIRED below
+  FRONT PANEL
     A1  ENVELOPE    attack + release together, snap .. swell
     A2  BRIGHTNESS  lowpass on the organ layer, dark .. bright
     A3  TREMULANT   amplitude LFO on the organ layer, off .. deep
@@ -36,19 +36,6 @@
 #define MIDI_FROM_USB       0     // 0 = DIN MIDI on RX (D0), 1 = USB serial bridge
 #define MIDI_CHANNEL        3     // 0 = omni, 1..16 = listen to one channel
 #define STARTUP_TEST_CHORD  1     // plays a chord at boot to check audio
-
-// Set PANEL_WIRED 0 if the pots come off again: a floating analog pin reads
-// drifting noise, which would wander the sound on its own. With it at 0 the
-// pots are never read and the DEF_* values below are the whole patch. The
-// toggle is safe either way -- INPUT_PULLUP makes an unwired pin read HIGH.
-#define PANEL_WIRED         1     // pots on A1..A5 are live
-#define PANEL_DEBUG         0     // 1 = print pot values over USB serial, 115200
-
-// --- where the sketch sits with no panel attached ---
-const float DEF_ATTACK_SEC   = 0.12f;
-const float DEF_RELEASE_SEC  = 0.75f;   // time constant
-const float DEF_CELESTE_CENTS= 4.0f;
-const int32_t DEF_VOLUME      = 99;     // /512
 
 // --- A1 sweep: attack and release move together, both exponential ---
 const float A1_ATK_MIN = 0.005f, A1_ATK_MAX = 2.0f;   // seconds
@@ -90,9 +77,6 @@ const uint32_t SW_DEBOUNCE_MS = 25;
 
 #if MIDI_FROM_USB
   #define MIDI_PORT Serial
-  #if PANEL_DEBUG
-    #error "PANEL_DEBUG needs USB serial, which MIDI_FROM_USB is already using"
-  #endif
 #else
   #define MIDI_PORT Serial1
 #endif
@@ -126,10 +110,11 @@ uint32_t voiceCounter = 0;
 // --- live parameters, written from loop(), read by the ISR ---------------
 // Each is a single aligned 32-bit word, so the writes are atomic on this core
 // and need no interrupt guard.
+// All of these are set from the pots by seedPots(), before the timer starts.
 volatile uint32_t releaseK  = 0;
 volatile int32_t  lpK       = 65536;    // 65536 == filter wide open
 volatile int32_t  tremDepth = 0;
-volatile int32_t  masterVol = DEF_VOLUME;
+volatile int32_t  masterVol = 0;
 
 bool padOn = true;
 
@@ -278,15 +263,6 @@ void setPad(bool on) {                           // D2
   // Clearing padHeld lets the pad RELEASE under notes already held, instead of
   // muting it -- a hard cut of a loud pad is a step into the DAC, i.e. a click.
   if (!on) for (int i = 0; i < NUM_VOICES; i++) voices[i].padHeld = false;
-}
-
-void applyDefaults() {
-  attackStep = (uint32_t)(ENV_MAX / (DEF_ATTACK_SEC * SR));
-  releaseK   = envRateK(DEF_RELEASE_SEC, SR);
-  lpK        = 65536;                            // wide open
-  tremDepth  = 0;
-  masterVol  = DEF_VOLUME;
-  setCelesteCents(DEF_CELESTE_CENTS);
 }
 
 // ------------------------------ panel ------------------------------------
@@ -444,15 +420,8 @@ void setup() {
     voices[i].tblB  = tables[1][0];
   }
 
-#if PANEL_DEBUG
-  Serial.begin(115200);
-#endif
-
-  applyDefaults();
   initToggles();
-#if PANEL_WIRED
   seedPots();                                    // start at the knob positions
-#endif
 
   analogWriteResolution(12);
   analogWrite(DAC, 2048);                        // enables the DAC on A0
@@ -480,20 +449,5 @@ void loop() {
 
   if (pollToggle(swPad, now)) setPad(swPad.committed);         // HIGH = on
 
-#if PANEL_WIRED
   pollPots();
-#endif
-
-#if PANEL_DEBUG
-  // Which knob is actually moving? Smoothed 0..1023, one line every 200 ms.
-  static uint32_t lastPrint = 0;
-  if (now - lastPrint >= 200) {
-    lastPrint = now;
-    Serial.print("ENV ");   Serial.print(pots[0].last);
-    Serial.print("  BRT "); Serial.print(pots[1].last);
-    Serial.print("  TRM "); Serial.print(pots[2].last);
-    Serial.print("  CEL "); Serial.print(pots[3].last);
-    Serial.print("  VOL "); Serial.println(pots[4].last);
-  }
-#endif
 }

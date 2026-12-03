@@ -61,16 +61,9 @@ purpose — a pipe organ key is either open or shut.
 
 ## Front panel
 
-Five linear pots and one latching toggle, all live.
-
-Set `PANEL_WIRED 0` if the pots come off again — a floating analog pin reads
-drifting noise, which would wander the sound on its own. At `0` the `DEF_*`
-constants are the whole patch and the pots are never read.
-
-Set `PANEL_DEBUG 1` to print all five smoothed pot values over USB serial at
-115200, five times a second. That is the quick way to find a knob that is
-miswired rather than broken. It needs the USB port, so it refuses to build
-alongside `MIDI_FROM_USB`.
+Five linear pots and one latching toggle. The knobs are the only source of
+truth: `seedPots()` reads all five before the audio timer starts, so the
+instrument comes up at whatever the panel is set to.
 
 **A5 at zero is silence**, and `A2` at zero is a 300 Hz lowpass, which is very
 muffled. Turn both up before judging a flash.
@@ -103,8 +96,7 @@ Measured, not estimated (`test/env_test.cpp` walks the real envelope):
 | 100% | 2.0 s | 5.0 s | 27.8 s |
 
 Both curves are exponential across the sweep, so the knob feels even under the
-hand. **Centre lands on the sketch's own defaults**, which is a useful place
-for it to be.
+hand, and centre detent lands on the patch this grew out of.
 
 The right-hand column is the catch. A voice is only freed once both its
 envelopes die, so at the top of the sweep a note ties up a voice for nearly
@@ -198,10 +190,6 @@ All at the top of `Naave.ino`:
 | `MIDI_CHANNEL` | `3` | `0` = omni, `1`–`16` = one channel |
 | `MIDI_FROM_USB` | `0` | `1` = take MIDI off USB serial instead of D0 |
 | `STARTUP_TEST_CHORD` | `1` | Boot chord |
-| `PANEL_WIRED` | `1` | Set `0` to ignore the pots and use the `DEF_*` values |
-| `PANEL_DEBUG` | `0` | Set `1` to print pot values over USB serial |
-| `DEF_ATTACK_SEC` | `0.12` | Organ attack with no panel attached |
-| `DEF_RELEASE_SEC` | `0.75` | Organ release constant, no panel |
 | `A1_REL_MAX` | `5.0` | Longest release the knob can reach. Trim by ear |
 | `PAD_ATTACK_SEC` | `3.0` | **The swell.** 2–5 s is the useful range |
 | `PAD_RELEASE_SEC` | `1.5` | Pad release constant |
