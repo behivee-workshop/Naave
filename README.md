@@ -113,6 +113,17 @@ muffled. Turn both up before judging a flash.
 | `A4` | Celeste | still ↔ wide | organ/pad detune, 0–12 cents |
 | `A5` | Volume | low ↔ full | clean master, whole instrument |
 | `D8` | Pad | up = on | the swell layer |
+| `D13` | Key LED | — | lit while any key is down |
+
+`D13` already drives the on-board LED, so it works with nothing wired. For a
+panel LED, anode (long leg) to `D13` through a **1 kΩ** and cathode to ground —
+that pin is already driving the on-board one in parallel, so keep the current
+modest.
+
+The light follows the **keys**, not the voices: release runs up to 28 s at the
+top of `A1`, and a light that stayed on that long would tell you nothing. It
+also ignores volume, which makes it a MIDI activity indicator — it blinks on
+incoming notes even with `A5` all the way down.
 
 Pots sit across the 5 V rail, wiper to the pin. The toggle needs no external
 parts — `INPUT_PULLUP` holds the pin high until the switch pulls it to ground.
@@ -163,7 +174,8 @@ the times above come in well under τ·ln(4096).
 - Volume and tremulant are squared, attack and release exponential — a linear
   pot on a linear parameter puts everything useful in one end of the travel.
 - `buildTables()` is never called from a knob: ~14,000 `sinf()` calls, boot only.
-- `D0`/`D1` are MIDI, `A0` is the DAC. Anything you add avoids those three.
+- `D0`/`D1` are MIDI, `A0` is the DAC, `D8` is the toggle, `D13` is the LED.
+- `PIN_LED` is already a macro in the Minima variant header — hence `PIN_KEY_LED`.
 
 ### The switch never mutes
 

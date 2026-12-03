@@ -23,6 +23,7 @@
     A4  CELESTE     organ/pad detune, still .. wide (silent with pad off)
     A5  VOLUME      clean master for the whole instrument
     D8  PAD         toggle: swell layer on/off     (open = HIGH = on)
+    D13 LED         lit while any key is down (also the on-board LED)
 
   The toggle is wired so an unconnected pin leaves the pad on, i.e. the
   designed sound. Listens on MIDI channel 3 (MIDI_CHANNEL, 0 = omni).
@@ -71,6 +72,7 @@ const int     NUM_H       = sizeof(H_NUM);
 
 const uint8_t  POT_PIN[5]   = { A1, A2, A3, A4, A5 };
 const uint8_t  PIN_SW_PAD   = 8;   // pad toggle: as wired
+const uint8_t  PIN_KEY_LED  = 13;  // on-board LED pin; PIN_LED is taken by the variant
 const int32_t  POT_DEADBAND = 4;        // ADC counts; below this, ignore movement
 const uint32_t SW_DEBOUNCE_MS = 25;
 // -------------------------------------------------------------------------
@@ -315,6 +317,22 @@ void initToggles() {
   setPad(p);
 }
 
+// ------------------------------ key LED ----------------------------------
+// Lit while a key is DOWN, not while voices are still releasing -- release
+// runs up to 28 s at the top of A1, and a light that stayed on that long
+// would tell you nothing. Reads the envelope state the ISR already keeps, so
+// it costs nothing and needs no extra flags.
+//
+// It also ignores volume, which makes it a MIDI activity light: it blinks on
+// incoming notes even with A5 all the way down.
+void updateLed() {
+  bool down = false;
+  for (int i = 0; i < NUM_VOICES; i++)
+    if (voices[i].state == 1) { down = true; break; }
+  static bool lit = false;
+  if (down != lit) { lit = down; digitalWrite(PIN_KEY_LED, lit); }
+}
+
 // ------------------------------ voices -----------------------------------
 void noteOn(uint8_t note) {
   int pick = -1;
@@ -420,6 +438,7 @@ void setup() {
     voices[i].tblB  = tables[1][0];
   }
 
+  pinMode(PIN_KEY_LED, OUTPUT);
   initToggles();
   seedPots();                                    // start at the knob positions
 
@@ -437,6 +456,7 @@ void setup() {
 #if STARTUP_TEST_CHORD
   const uint8_t chord[] = { 33, 45, 57, 60, 64 };   // low A pedal + A minor
   for (uint8_t n : chord) noteOn(n);
+  updateLed();                                      // lit for the boot chord too
   delay((unsigned long)(PAD_ATTACK_SEC * 1000) + 2000);  // hear the swell peak
   for (uint8_t n : chord) noteOff(n);
 #endif
@@ -450,4 +470,5 @@ void loop() {
   if (pollToggle(swPad, now)) setPad(swPad.committed);         // HIGH = on
 
   pollPots();
+  updateLed();
 }
