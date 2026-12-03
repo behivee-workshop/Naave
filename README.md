@@ -61,10 +61,19 @@ purpose — a pipe organ key is either open or shut.
 
 ## Front panel
 
-Five linear pots and one latching toggle. **Nothing is read until you set
-`PANEL_WIRED 1`** — a floating analog pin reads drifting noise, which would
-wander the sound on its own. With it at `0` the `DEF_*` constants are the whole
-patch, and the sketch sounds exactly as it did before the panel existed.
+Five linear pots and one latching toggle, all live.
+
+Set `PANEL_WIRED 0` if the pots come off again — a floating analog pin reads
+drifting noise, which would wander the sound on its own. At `0` the `DEF_*`
+constants are the whole patch and the pots are never read.
+
+Set `PANEL_DEBUG 1` to print all five smoothed pot values over USB serial at
+115200, five times a second. That is the quick way to find a knob that is
+miswired rather than broken. It needs the USB port, so it refuses to build
+alongside `MIDI_FROM_USB`.
+
+**A5 at zero is silence**, and `A2` at zero is a 300 Hz lowpass, which is very
+muffled. Turn both up before judging a flash.
 
 | Pin | Control | Sweep | Acts on |
 |---|---|---|---|
@@ -189,7 +198,8 @@ All at the top of `Naave.ino`:
 | `MIDI_CHANNEL` | `3` | `0` = omni, `1`–`16` = one channel |
 | `MIDI_FROM_USB` | `0` | `1` = take MIDI off USB serial instead of D0 |
 | `STARTUP_TEST_CHORD` | `1` | Boot chord |
-| `PANEL_WIRED` | `0` | Set `1` once the pots are on `A1`–`A5` |
+| `PANEL_WIRED` | `1` | Set `0` to ignore the pots and use the `DEF_*` values |
+| `PANEL_DEBUG` | `0` | Set `1` to print pot values over USB serial |
 | `DEF_ATTACK_SEC` | `0.12` | Organ attack with no panel attached |
 | `DEF_RELEASE_SEC` | `0.75` | Organ release constant, no panel |
 | `A1_REL_MAX` | `5.0` | Longest release the knob can reach. Trim by ear |

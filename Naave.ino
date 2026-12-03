@@ -37,11 +37,12 @@
 #define MIDI_CHANNEL        3     // 0 = omni, 1..16 = listen to one channel
 #define STARTUP_TEST_CHORD  1     // plays a chord at boot to check audio
 
-// 0 until the pots are physically on A1..A5. A floating analog pin reads
-// drifting noise, which would wander the sound on its own; with this at 0 the
-// pots are never read and the DEF_* values below are the whole patch. The two
-// toggles are safe either way -- INPUT_PULLUP makes an unwired pin read HIGH.
-#define PANEL_WIRED         0
+// Set PANEL_WIRED 0 if the pots come off again: a floating analog pin reads
+// drifting noise, which would wander the sound on its own. With it at 0 the
+// pots are never read and the DEF_* values below are the whole patch. The
+// toggle is safe either way -- INPUT_PULLUP makes an unwired pin read HIGH.
+#define PANEL_WIRED         1     // pots on A1..A5 are live
+#define PANEL_DEBUG         0     // 1 = print pot values over USB serial, 115200
 
 // --- where the sketch sits with no panel attached ---
 const float DEF_ATTACK_SEC   = 0.12f;
@@ -89,6 +90,9 @@ const uint32_t SW_DEBOUNCE_MS = 25;
 
 #if MIDI_FROM_USB
   #define MIDI_PORT Serial
+  #if PANEL_DEBUG
+    #error "PANEL_DEBUG needs USB serial, which MIDI_FROM_USB is already using"
+  #endif
 #else
   #define MIDI_PORT Serial1
 #endif
@@ -440,6 +444,10 @@ void setup() {
     voices[i].tblB  = tables[1][0];
   }
 
+#if PANEL_DEBUG
+  Serial.begin(115200);
+#endif
+
   applyDefaults();
   initToggles();
 #if PANEL_WIRED
@@ -474,5 +482,18 @@ void loop() {
 
 #if PANEL_WIRED
   pollPots();
+#endif
+
+#if PANEL_DEBUG
+  // Which knob is actually moving? Smoothed 0..1023, one line every 200 ms.
+  static uint32_t lastPrint = 0;
+  if (now - lastPrint >= 200) {
+    lastPrint = now;
+    Serial.print("ENV ");   Serial.print(pots[0].last);
+    Serial.print("  BRT "); Serial.print(pots[1].last);
+    Serial.print("  TRM "); Serial.print(pots[2].last);
+    Serial.print("  CEL "); Serial.print(pots[3].last);
+    Serial.print("  VOL "); Serial.println(pots[4].last);
+  }
 #endif
 }
