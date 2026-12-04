@@ -11,6 +11,9 @@
   - MIDI in   : DIN MIDI on D0/RX (Serial1, 31250 baud) via 6N138 optocoupler
                 or USB serial (set MIDI_FROM_USB 1 and use a serial-MIDI
                 bridge such as Hairless MIDI on the computer)
+  - MIDI thru : every byte in is echoed to D1/TX unchanged, so the organ can
+                sit in the middle of a chain. All channels, sysex and clock
+                pass even though the organ itself ignores them.
 
   MIDI implementation (organ style: velocity is ignored on purpose)
     Note On/Off                       notes are all it listens to
@@ -463,7 +466,16 @@ void setup() {
 }
 
 void loop() {
-  while (MIDI_PORT.available()) midiByte((uint8_t)MIDI_PORT.read());
+  while (MIDI_PORT.available()) {
+    uint8_t b = (uint8_t)MIDI_PORT.read();
+    // THRU first, so downstream gear sees the byte with the least delay. A
+    // raw echo is the whole job: it preserves running status, sysex and
+    // realtime bytes that the parser below throws away, and leaves every
+    // channel intact. In and out run at the same baud, so the TX buffer can
+    // never fall behind -- it only has to cover one pass of this loop.
+    MIDI_PORT.write(b);
+    midiByte(b);
+  }
 
   uint32_t now = millis();
 
