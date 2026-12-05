@@ -10,7 +10,7 @@
 
 static const float SR = 32768.0f;
 
-static int16_t table[SAW_LEVELS][SAW_TBL];
+static int16_t table[SAW_LEVELS][SAW_STRIDE];
 static int16_t sine[SAW_TBL];
 static int32_t acc[SAW_TBL];
 
@@ -45,6 +45,8 @@ int main(void) {
     printf("  level %d  H=%3d  peak %5d  h1 %7.1f  h1/h2 %.2f  at H %6.2f  above H %6.3f\n",
            l, H, peak, h1, h1 / h2, atH, above);
 
+    // The guard entry the interpolator relies on to skip its mask.
+    assert(table[l][SAW_TBL] == table[l][0] && "guard entry missing or stale");
     // Filled and normalised.
     assert(peak > 14000 && peak <= 15100 && "level unfilled or badly scaled");
     // Built from sines: no DC. A large offset means a summation bug.

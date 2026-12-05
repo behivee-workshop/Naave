@@ -60,30 +60,48 @@ that no note from MIDI 21–108 aliases.
 ## The budget, measured
 
 At 32.768 kHz there are **1464 cycles per sample**. Measured on hardware with
-the Cortex-M4 cycle counter, across both modes:
+the Cortex-M4 cycle counter, after optimising the oscillator loop:
 
 | | |
 |---|---:|
 | Fixed — filter, soft clip, DAC write, ISR entry | 358 |
-| Per oscillator | ~30 |
+| Per oscillator | ~23 |
 | Per voice envelope | ~29 |
 
 | Mode | | cycles | |
 |---|---|---:|---:|
-| Thin | 6 voices × 4 osc | 1244 | **84%** |
-| Fat | 4 voices × 6 osc | 1186 | **81%** |
+| Thin | 6 voices × 4 osc | 1088 | **74%** |
+| Fat | 4 voices × 6 osc | ~1030 | **70%** |
 
-**24 oscillators is the ceiling.** A fifth oscillator at 6 voices would be 30
-oscillators ≈ 97%, which starves `loop()` — and a starved `loop()` means no
-MIDI and no pots, because both are serviced there.
+### Headroom is the point
 
-Which is why `D8` trades rather than adds: 6×4 and 4×6 are the same 24
-oscillators spent differently. `oscTrim` is `768/oscCount`, so a single note
-is equally loud either way and the switch reads as thickness, not volume.
+The optimisation took the oscillator from ~30 cycles to ~23 — about 20% —
+and that margin is **deliberately banked, not spent**. 30 oscillators would
+fit at ~97%, and it would be a bad trade: `loop()` services MIDI *and* the
+pots, so starving it doesn't degrade gracefully, it stops responding
+entirely. That was the silent-MIDI failure earlier in this build.
 
-Switching releases rather than mutes, and fills every increment for the new
-count before publishing it, so the ISR never reads six oscillators while
-three still hold stale increments.
+So the ceiling is ~30 oscillators and we run 24.
+
+### What the optimisation did
+
+- **A guard entry** at `table[TBL]` holding a copy of `table[0]`, so the
+  interpolator reads `t[i+1]` without masking `i+1` back into range. One
+  instruction off every oscillator of every sample.
+- **Unrolled** the oscillator bank into fixed 4- and 6-wide paths, trading
+  one branch per voice for the whole loop's overhead.
+- **Every phase advanced before any lookup**, so the loads issue back to
+  back instead of each waiting on its own add.
+
+## Is 24 enough for "18 oscillators"?
+
+Yes, with room over. The Arturia patch that started this is 18 oscillators
+for the whole sound. In fat mode a **three-note chord is exactly 18**, and a
+four-note chord is 24.
+
+Beyond about six oscillators per note, more of them adds very little — what
+makes a stack sound massive is the **detune spread** (`A4`) and the drift
+below, not the count.
 
 ## Drift
 

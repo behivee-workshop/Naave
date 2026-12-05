@@ -18,6 +18,12 @@
 
   24 sawtooth oscillators, split either 6x4 or 4x6 by the D8 toggle.
 
+  HEADROOM
+    Deliberately run at ~74% of the audio ISR, not the ~97% that 30
+    oscillators would cost. loop() services MIDI and the pots, so starving
+    it does not degrade gracefully -- it stops responding entirely. The
+    inner loop was optimised to BUY that margin, not to spend it.
+
   DRIFT
     Each oscillator slot wanders a couple of cents on its own slow cycle,
     all at incommensurate rates so they never line up. Static detune is
@@ -84,7 +90,7 @@ const int      LEVELS     = SAW_LEVELS;
 const uint32_t ENV_MAX    = 1UL << 24;
 const uint32_t ENV_OFF    = 1UL << 12;
 
-int16_t  saw[LEVELS][TBL];        // 8 KB, the only large allocation
+int16_t  saw[LEVELS][SAW_STRIDE]; // 8 KB, the only large allocation
 uint32_t noteInc[128];
 uint8_t  noteLevel[128];
 uint32_t attackStep, releaseK;
@@ -139,11 +145,13 @@ struct Toggle { uint8_t pin; bool committed, pending; uint32_t since; };
 Toggle sw;
 
 // ------------------------------ audio ISR --------------------------------
+// The guard entry at t[TBL] removes the mask on i+1, and issuing both loads
+// before either is used keeps the second off the critical path.
 static inline int32_t lookup(const int16_t* t, uint32_t p) {
-  uint32_t i = p >> 23;                          // TBL == 512 -> 9 bits
-  int32_t  a = t[i];
-  int32_t  b = t[(i + 1) & (TBL - 1)];
-  int32_t  f = (p >> 7) & 0xFFFF;
+  const int16_t* e = t + (p >> 23);              // TBL == 512 -> 9 bits
+  int32_t a = e[0];
+  int32_t b = e[1];                              // safe: guard entry
+  int32_t f = (p >> 7) & 0xFFFF;
   return a + (((b - a) * f) >> 16);
 }
 
@@ -178,10 +186,22 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
     }
     v.env = e;
 
-    int32_t s = 0;
-    for (int o = 0; o < nOsc; o++) {
-      v.phase[o] += v.inc[o];
-      s += lookup(v.tbl, v.phase[o]);
+    // Unrolled, and every phase advanced before any lookup: the adds are
+    // independent, so the loads issue back to back instead of each waiting
+    // on its own add. Costs one branch per voice and saves the loop.
+    const int16_t* t = v.tbl;
+    uint32_t* ph = v.phase;
+    const uint32_t* ic = v.inc;
+    int32_t s;
+    if (nOsc == 4) {
+      ph[0] += ic[0]; ph[1] += ic[1]; ph[2] += ic[2]; ph[3] += ic[3];
+      s = lookup(t, ph[0]) + lookup(t, ph[1])
+        + lookup(t, ph[2]) + lookup(t, ph[3]);
+    } else {
+      ph[0] += ic[0]; ph[1] += ic[1]; ph[2] += ic[2];
+      ph[3] += ic[3]; ph[4] += ic[4]; ph[5] += ic[5];
+      s = lookup(t, ph[0]) + lookup(t, ph[1]) + lookup(t, ph[2])
+        + lookup(t, ph[3]) + lookup(t, ph[4]) + lookup(t, ph[5]);
     }
     // env is 0..256, so >>8 is unity. The oscillators are DETUNED -- they
     // drift in and out of phase rather than stacking, so their peak is
