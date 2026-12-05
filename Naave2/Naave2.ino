@@ -1,108 +1,123 @@
 /*
-  Naave2.ino  --  Arduino UNO R4 Minima
+  Naave2.ino  --  sawtooth string ensemble for Arduino UNO R4 Minima
   -------------------------------------------------------------------------
-  CHASSIS ONLY. The hardware platform is identical to Naave, which is a
-  finished instrument and is not touched by anything here.
-
-    A0        audio out, 12-bit DAC, 22.05 kHz timer ISR
-    A1 .. A4  row of pots -- READ AND SMOOTHED, NOT YET ASSIGNED
-    A5        master volume
-    D8        toggle -- READ AND DEBOUNCED, NOT YET ASSIGNED
+    A0        audio out, 12-bit DAC, 32.768 kHz timer ISR
+    A1        ATTACK      how long the note takes to arrive
+    A2        RELEASE     how long it fades after note off
+    A3        BRIGHTNESS  2-pole lowpass over the whole ensemble
+    A4        DETUNE      unison <-> wide. The ensemble character
+    A5        MASTER VOLUME
+    D8        toggle -- read and debounced, NOT YET ASSIGNED
     D13       LED, lit while any key is down
     D0 / RX   MIDI in, 31250 baud, via 6N138 optocoupler
-    D1 / TX   MIDI thru, every byte echoed unchanged
+    D1 / TX   MIDI thru, every byte echoed (Thru::Full), so the module
+              daisy-chains. Acts on channel 3 only, passes all 16.
 
-  Acts on notes from MIDI channel 3 only. Velocity is ignored.
+  8 voices, 3 detuned sawtooth oscillators each = 24 oscillators.
 
-  WHAT IS NOT DECIDED YET
-    The sound engine. What sits below is a PLACEHOLDER: eight plain sine
-    voices with a fixed fast attack and short release, enough to prove MIDI
-    in, the note path, the volume pot, the LED and the audio out all work on
-    real hardware. It is meant to be replaced wholesale, not built on.
+  WHY NOT MOZZI
+    Mozzi runs on this board and targets the same A0 DAC, but its Oscil is
+    hardcoded to int8_t tables and does not interpolate, and all 60 of its
+    band-limited saw tables are 8-bit. Naave's oscillator is 16-bit AND
+    interpolated, which is audibly better on a sustained pad. The tables
+    were the only reason to take the dependency, so they are generated
+    here instead. The MIDI library is still worth having.
 
-    Also undecided: what A1..A4 and the D8 toggle control. They are wired and
-    read, and their values are sitting in pots[0..3].last and toggleOn,
-    waiting for something to drive.
+  THE OSCILLATOR
+    Band-limited sawtooth mipmaps, built at boot. A saw is sum(sin(n.x)/n),
+    so accumulating harmonics in order and snapshotting at each boundary
+    yields every level in ONE pass. The inner term comes from a sine table
+    rather than sinf(), which turns ~400k transcendental calls into ~400k
+    array reads -- milliseconds instead of a minute.
 */
 
 #include <Arduino.h>
 #include "FspTimer.h"
+#include <MIDI.h>
+#include "sawtables.h"
 
 // ------------------------- user settings ---------------------------------
-#define MIDI_FROM_USB       0     // 0 = DIN MIDI on RX (D0), 1 = USB serial bridge
-#define MIDI_CHANNEL        3     // 0 = omni, 1..16 = listen to one channel
-#define STARTUP_TEST_CHORD  1     // plays a chord at boot to check audio
+#define MIDI_CHANNEL        3     // 1..16
+#define STARTUP_TEST_CHORD  1
 
-// --- placeholder engine, expect all of this to go ---
-const float PH_ATTACK_SEC  = 0.005f;
-const float PH_RELEASE_SEC = 0.30f;   // time constant
-
-const int32_t VOL_MAX = 130;          // A5, /512
+// Pot sweeps. Both envelope times are exponential so the knob feels even.
+const float ATK_MIN = 0.002f, ATK_MAX = 3.0f;    // seconds
+const float REL_MIN = 0.03f,  REL_MAX = 4.0f;    // time constant, seconds
+const float BRIGHT_MIN_HZ = 180.0f, BRIGHT_MAX_HZ = 12000.0f;
+const float DETUNE_MAX_CENTS = 22.0f;            // +/- spread of the outer ranks
+const int32_t VOL_MAX = 150;                     // /512
 
 const uint8_t  POT_PIN[5]     = { A1, A2, A3, A4, A5 };
 const uint8_t  PIN_TOGGLE     = 8;
 const uint8_t  PIN_KEY_LED    = 13;   // PIN_LED is taken by the MINIMA variant
-const int32_t  POT_DEADBAND   = 4;    // ADC counts
+const int32_t  POT_DEADBAND   = 4;
 const uint32_t SW_DEBOUNCE_MS = 25;
 // -------------------------------------------------------------------------
 
-#if MIDI_FROM_USB
-  #define MIDI_PORT Serial
-#else
-  #define MIDI_PORT Serial1
-#endif
+MIDI_CREATE_INSTANCE(HardwareSerial, Serial1, MIDI);
 
-const uint32_t SR         = 22050;
+const uint32_t SR         = 32768;
 const int      NUM_VOICES = 8;
-const int      TBL        = 256;
+const int      OSC_PER_V  = 3;
+const int      TBL        = SAW_TBL;
+const int      LEVELS     = SAW_LEVELS;
 const uint32_t ENV_MAX    = 1UL << 24;
 const uint32_t ENV_OFF    = 1UL << 12;
 
-int16_t  sine[TBL];
+int16_t  saw[LEVELS][TBL];        // 8 KB, the only large allocation
 uint32_t noteInc[128];
+uint8_t  noteLevel[128];
 uint32_t attackStep, releaseK;
 
 struct Voice {
-  uint32_t phase, inc;
+  uint32_t phase[OSC_PER_V];
+  uint32_t inc[OSC_PER_V];
   volatile uint32_t env;          // Q24
   volatile uint8_t  state;        // 0 idle, 1 on, 2 release
+  const int16_t* tbl;
   uint8_t  note;
   uint32_t age;
 };
 Voice voices[NUM_VOICES];
 uint32_t voiceCounter = 0;
 
-volatile int32_t masterVol = 0;   // A5, set by seedPots() before the timer runs
+// Written from loop(), read by the ISR. Each is a single aligned 32-bit
+// word, so the writes are atomic on this core and need no guard.
+volatile int32_t masterVol = 0;
+volatile int32_t lpK       = 65536;    // 65536 == wide open
+float detuneCents = 8.0f;
 
-// .ino auto-prototypes are emitted above the first function, so any type used
-// in a signature has to be declared up here.
+// ISR-only filter state
+int32_t lp1 = 0, lp2 = 0;
+
+// .ino auto-prototypes are emitted above the first function, so any type
+// named in a signature has to be declared up here.
 struct Pot { int32_t sm; int32_t last; };
 Pot pots[5];
 uint8_t potTurn = 0;
 
 struct Toggle { uint8_t pin; bool committed, pending; uint32_t since; };
 Toggle sw;
-bool toggleOn = false;            // D8, nothing reads this yet
+bool toggleOn = false;                 // D8, nothing reads this yet
 
-// Same decay as Naave's env.h, inlined: an Arduino sketch can only include
-// from its own folder, so there is no way to share the header without making
-// it a library. Four lines is cheaper than that. The formula is the one
-// test/env_test.cpp proves cannot stall or wrap.
-// k = 2^32 / tau_in_samples.
+// ------------------------------ audio ISR --------------------------------
+static inline int32_t lookup(const int16_t* t, uint32_t p) {
+  uint32_t i = p >> 23;                          // TBL == 512 -> 9 bits
+  int32_t  a = t[i];
+  int32_t  b = t[(i + 1) & (TBL - 1)];
+  int32_t  f = (p >> 7) & 0xFFFF;
+  return a + (((b - a) * f) >> 16);
+}
+
+// k = 2^32 / tau_in_samples. The +1 keeps the step >= 1, so an envelope can
+// neither stall short of zero nor wrap past it. Same maths as Naave's env.h,
+// which test/env_test.cpp proves; an Arduino sketch cannot include across
+// folders, so it is repeated rather than shared.
 static inline uint32_t envRateK(float tauSec, float sr) {
   return (uint32_t)(4294967296.0f / (tauSec * sr));
 }
 static inline uint32_t envDecay(uint32_t e, uint32_t k) {
   return (uint32_t)(((uint64_t)e * k) >> 32) + 1;
-}
-
-// ------------------------------ audio ISR --------------------------------
-static inline int32_t lookup(const int16_t* t, uint32_t p) {
-  uint32_t i = p >> 24;
-  int32_t  a = t[i];
-  int32_t  b = t[(i + 1) & 0xFF];
-  int32_t  f = (p >> 8) & 0xFFFF;
-  return a + (((b - a) * f) >> 16);
 }
 
 FspTimer audioTimer;
@@ -123,11 +138,20 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
     }
     v.env = e;
 
-    v.phase += v.inc;
-    mix += (lookup(sine, v.phase) * (int32_t)(e >> 16)) >> 8;   // env 0..256
+    int32_t s = 0;
+    for (int o = 0; o < OSC_PER_V; o++) {
+      v.phase[o] += v.inc[o];
+      s += lookup(v.tbl, v.phase[o]);
+    }
+    mix += (s * (int32_t)(e >> 16)) >> 10;       // env 0..256, /4 for 3 oscs
   }
 
-  int32_t out = (mix * masterVol) >> 9;
+  // A3 brightness: two cascaded one-poles, 12 dB/oct. No resonance, which is
+  // both cheaper and closer to how a real string machine filtered.
+  lp1 += (int32_t)(((int64_t)(mix - lp1) * lpK) >> 16);
+  lp2 += (int32_t)(((int64_t)(lp1 - lp2) * lpK) >> 16);
+
+  int32_t out = (lp2 * masterVol) >> 9;
 
   // soft clip to 12-bit
   float f = out * (1.0f / 16384.0f);
@@ -138,41 +162,75 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
   R_DAC->DADR[0] = (uint16_t)y;
 }
 
-// ------------------------------ setup helpers ----------------------------
+// ------------------------------ tables -----------------------------------
 void buildTables() {
-  for (int i = 0; i < TBL; i++)
-    sine[i] = (int16_t)(16000.0f * sinf(2.0f * PI * i / TBL));
+  // Scratch, static rather than stack -- the R4 gives loop() only 1 KB.
+  // Only needed at boot; 3 KB is cheaper than the code to reclaim it.
+  static int16_t sine[TBL];
+  static int32_t acc[TBL];
+  buildSawTables(saw, sine, acc);
 
   for (int n = 0; n < 128; n++) {
     float f = 440.0f * powf(2.0f, (n - 69) / 12.0f);
-    noteInc[n] = (uint32_t)(f * 4294967296.0f / SR);
+    noteInc[n]   = (uint32_t)(f * 4294967296.0f / SR);
+    noteLevel[n] = (uint8_t)sawLevelForFreq(f, (float)SR);
   }
-  // A sine has no harmonics, so nothing to band-limit -- but the notes above
-  // about MIDI 123 are themselves past Nyquist and will fold down. No real
-  // keyboard reaches them.
+}
 
-  attackStep = (uint32_t)(ENV_MAX / (PH_ATTACK_SEC * SR));
-  releaseK   = envRateK(PH_RELEASE_SEC, SR);
+// ------------------------------ parameters -------------------------------
+void setVoicePitch(Voice& v) {
+  float base = noteInc[v.note];
+  float mul  = powf(2.0f, detuneCents / 1200.0f);
+  v.inc[0] = (uint32_t)(base / mul);
+  v.inc[1] = (uint32_t)base;
+  v.inc[2] = (uint32_t)(base * mul);
+}
+
+void setAttack(float f) {                        // A1
+  float t = ATK_MIN * powf(ATK_MAX / ATK_MIN, f);
+  attackStep = (uint32_t)(ENV_MAX / (t * SR));
+  if (!attackStep) attackStep = 1;
+}
+
+void setRelease(float f) {                       // A2
+  float t = REL_MIN * powf(REL_MAX / REL_MIN, f);
+  releaseK = envRateK(t, SR);
+}
+
+void setBrightness(float f) {                    // A3
+  float fc = BRIGHT_MIN_HZ * powf(BRIGHT_MAX_HZ / BRIGHT_MIN_HZ, f);
+  float k  = 1.0f - expf(-2.0f * PI * fc / SR);
+  int32_t v = (int32_t)(k * 65536.0f);
+  lpK = v > 65536 ? 65536 : (v < 1 ? 1 : v);
+}
+
+void setDetune(float f) {                        // A4
+  detuneCents = f * f * DETUNE_MAX_CENTS;        // squared: fine control when narrow
+  // Live under the hand: 32-bit aligned writes, atomic on this core.
+  for (int i = 0; i < NUM_VOICES; i++)
+    if (voices[i].state) setVoicePitch(voices[i]);
 }
 
 void setVolume(float f) {                        // A5
-  masterVol = (int32_t)(f * f * VOL_MAX);         // squared: linear pot, log ears
+  masterVol = (int32_t)(f * f * VOL_MAX);
 }
 
 // ------------------------------ panel ------------------------------------
 void applyPot(uint8_t i, int32_t raw) {
   float f = raw * (1.0f / 1023.0f);
   switch (i) {
-    case 0: case 1: case 2: case 3:
-      break;                                     // A1..A4: nothing to drive yet
-    case 4: setVolume(f); break;
+    case 0: setAttack(f);     break;
+    case 1: setRelease(f);    break;
+    case 2: setBrightness(f); break;
+    case 3: setDetune(f);     break;
+    case 4: setVolume(f);     break;
   }
 }
 
 void seedPots() {
   for (uint8_t i = 0; i < 5; i++) {
     int32_t raw = analogRead(POT_PIN[i]);
-    pots[i].sm   = raw << 4;                     // seed, so it does not ramp from 0
+    pots[i].sm   = raw << 4;
     pots[i].last = raw;
     applyPot(i, raw);
   }
@@ -182,7 +240,7 @@ void seedPots() {
 void pollPots() {
   Pot& p = pots[potTurn];
   int32_t raw = analogRead(POT_PIN[potTurn]);
-  p.sm += ((raw << 4) - p.sm) >> 3;              // exponential average
+  p.sm += ((raw << 4) - p.sm) >> 3;
   int32_t val = p.sm >> 4;
   int32_t d = val - p.last;
   if (d < 0) d = -d;
@@ -204,17 +262,13 @@ void initToggle() {
   pinMode(PIN_TOGGLE, INPUT_PULLUP);
   bool p = digitalRead(PIN_TOGGLE) == HIGH;      // unwired reads HIGH
   sw = { PIN_TOGGLE, p, p, 0 };
-  toggleOn = !p;                                 // closed to ground == on
+  toggleOn = !p;
 }
 
 // ------------------------------ key LED ----------------------------------
-// Lit while a key is DOWN, same as Naave. Reads the envelope state the ISR
-// already keeps, so there is no flag to maintain and no ISR cost. Following
-// the keys rather than the voices matters: the light goes out when you let
-// go, instead of hanging on through the release.
-//
-// It also ignores masterVol, which makes it a MIDI activity indicator -- it
-// lights on incoming notes even with A5 all the way down.
+// Lit while a key is DOWN, as Naave. Follows the keys rather than the
+// voices, so it goes out when you let go instead of hanging on through a
+// 4 s release. Ignores masterVol, which makes it a MIDI activity light.
 void updateLed() {
   bool down = false;
   for (int i = 0; i < NUM_VOICES; i++)
@@ -246,8 +300,14 @@ void noteOn(uint8_t note) {
   noInterrupts();
   bool fresh = (v.state == 0) || (v.note != note);
   v.note = note;
-  v.inc  = noteInc[note];
-  if (fresh) { v.phase = 0; v.env = 0; }
+  v.tbl  = saw[noteLevel[note]];
+  setVoicePitch(v);
+  if (fresh) {
+    // Stagger the starting phases. Three oscillators starting together give
+    // one loud transient spike before the detuning pulls them apart.
+    for (int o = 0; o < OSC_PER_V; o++) v.phase[o] = (uint32_t)o << 30;
+    v.env = 0;
+  }
   v.age   = ++voiceCounter;
   v.state = 1;
   interrupts();
@@ -267,55 +327,33 @@ void allOff(bool hard) {
   interrupts();
 }
 
-// ------------------------------ MIDI parser ------------------------------
-uint8_t runStatus = 0, dBuf[2], dCount = 0, dNeeded = 0;
-
-void handleMessage(uint8_t status, uint8_t d1, uint8_t d2) {
-  uint8_t type = status & 0xF0;
-  uint8_t ch   = (status & 0x0F) + 1;
-  if (MIDI_CHANNEL && ch != MIDI_CHANNEL) return;
-
-  switch (type) {
-    case 0x90: if (d2) { noteOn(d1); break; }   // vel 0 = note off -> fall through
-    case 0x80: noteOff(d1); break;
-    case 0xB0:                                  // panic only
-      if (d1 == 120) allOff(true);
-      else if (d1 == 123) allOff(false);
-      break;
-  }
+// ------------------------------ MIDI -------------------------------------
+// The library handles running status, sysex and realtime, and its Thru::Full
+// echo is independent of the input channel filter -- so the organ acts on
+// channel 3 while all 16 pass to TX for the next module in the chain.
+void onNoteOn(byte, byte note, byte velocity) {
+  if (velocity) noteOn(note); else noteOff(note);   // vel 0 == note off
 }
-
-void midiByte(uint8_t b) {
-  if (b >= 0xF8) return;                         // realtime (clock etc.)
-  if (b & 0x80) {
-    if (b >= 0xF0) { runStatus = 0; return; }    // sysex / system common
-    runStatus = b; dCount = 0;
-    uint8_t t = b & 0xF0;
-    dNeeded = (t == 0xC0 || t == 0xD0) ? 1 : 2;
-    return;
-  }
-  if (!runStatus) return;
-  dBuf[dCount++] = b;
-  if (dCount >= dNeeded) {
-    dCount = 0;
-    handleMessage(runStatus, dBuf[0], dNeeded > 1 ? dBuf[1] : 0);
-  }
+void onNoteOff(byte, byte note, byte) { noteOff(note); }
+void onControlChange(byte, byte cc, byte) {
+  if (cc == 120) allOff(true);
+  else if (cc == 123) allOff(false);
 }
 
 // ------------------------------ Arduino ----------------------------------
 void setup() {
-#if MIDI_FROM_USB
-  MIDI_PORT.begin(115200);
-#else
-  MIDI_PORT.begin(31250);
-#endif
-
   buildTables();
   for (int i = 0; i < NUM_VOICES; i++) voices[i].state = 0;
 
   pinMode(PIN_KEY_LED, OUTPUT);
   initToggle();
   seedPots();                                    // start at the knob positions
+
+  MIDI.setHandleNoteOn(onNoteOn);
+  MIDI.setHandleNoteOff(onNoteOff);
+  MIDI.setHandleControlChange(onControlChange);
+  MIDI.begin(MIDI_CHANNEL);                      // act on this channel only
+  MIDI.turnThruOn(midi::Thru::Full);             // but pass everything on
 
   analogWriteResolution(12);
   analogWrite(DAC, 2048);                        // enables the DAC on A0
@@ -329,28 +367,18 @@ void setup() {
   audioTimer.start();
 
 #if STARTUP_TEST_CHORD
-  const uint8_t chord[] = { 57, 60, 64 };        // A minor, so A5 and A0 are provable
+  const uint8_t chord[] = { 45, 57, 60, 64 };    // A minor over a low A
   for (uint8_t n : chord) noteOn(n);
-  updateLed();                                   // lit for the boot chord too
-  delay(1200);
+  updateLed();
+  delay(2000);
   for (uint8_t n : chord) noteOff(n);
 #endif
 }
 
 void loop() {
-  while (MIDI_PORT.available()) {
-    uint8_t b = (uint8_t)MIDI_PORT.read();
-    // THRU first, so downstream gear sees the byte with the least delay. A raw
-    // echo preserves running status, sysex and realtime bytes that the parser
-    // below discards, and leaves all 16 channels intact. In and out share a
-    // baud rate, so TX only has to cover one pass of this loop.
-    MIDI_PORT.write(b);
-    midiByte(b);
-  }
-
+  MIDI.read();                                   // parses, dispatches, and thrus
   uint32_t now = millis();
   if (pollToggle(sw, now)) toggleOn = !sw.committed;   // nothing reads it yet
-
   pollPots();
   updateLed();
 }
