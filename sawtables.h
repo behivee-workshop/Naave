@@ -10,7 +10,7 @@
   term reads a sine table rather than calling sinf(), which turns ~100k
   transcendental calls into ~100k array reads.
 
-  Shared by Naave2.ino and test/saw_test.cpp. It lives beside the sketch
+  Shared by Naave.ino and test/saw_test.cpp. It lives beside the sketch
   because an Arduino sketch can only include from its own folder.
 */
 

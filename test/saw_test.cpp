@@ -1,12 +1,12 @@
 // g++ -O2 -o /tmp/saw_test test/saw_test.cpp && /tmp/saw_test
 //
-// Exercises the real generator from Naave2/sawtables.h -- not a copy -- so a
+// Exercises the real generator from sawtables.h -- not a copy -- so a
 // mistake in the sketch's tables fails here.
 #include <assert.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
-#include "../Naave2/sawtables.h"
+#include "../sawtables.h"
 
 static const float SR = 32768.0f;
 
