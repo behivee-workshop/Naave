@@ -45,7 +45,10 @@ const float ATK_MIN = 0.002f, ATK_MAX = 3.0f;    // seconds
 const float REL_MIN = 0.03f,  REL_MAX = 4.0f;    // time constant, seconds
 const float BRIGHT_MIN_HZ = 180.0f, BRIGHT_MAX_HZ = 12000.0f;
 const float DETUNE_MAX_CENTS = 22.0f;            // +/- spread of the outer ranks
-const int32_t VOL_MAX = 150;                     // /512
+// /512. Four or five notes near the top of the sweep will touch the soft
+// clipper, which on a saw pad reads as warmth rather than distortion. Back
+// A5 off if you want it perfectly clean.
+const int32_t VOL_MAX = 150;
 
 const uint8_t  POT_PIN[5]     = { A1, A2, A3, A4, A5 };
 const uint8_t  PIN_TOGGLE     = 8;
@@ -143,7 +146,10 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
       v.phase[o] += v.inc[o];
       s += lookup(v.tbl, v.phase[o]);
     }
-    mix += (s * (int32_t)(e >> 16)) >> 10;       // env 0..256, /4 for 3 oscs
+    // env is 0..256, so >>8 is unity. The three oscillators are DETUNED --
+    // they drift in and out of phase rather than stacking, so their peak is
+    // nowhere near 3x and dividing for it only threw away 12 dB.
+    mix += (s * (int32_t)(e >> 16)) >> 8;
   }
 
   // A3 brightness: two cascaded one-poles, 12 dB/oct. No resonance, which is
@@ -178,12 +184,16 @@ void buildTables() {
 }
 
 // ------------------------------ parameters -------------------------------
+// detuneMul is precomputed: setVoicePitch() runs inside noInterrupts() in
+// noteOn(), and a powf() there stalls the audio ISR for every note. Exactly
+// the bug that was in Naave's pitch bend.
+float detuneMul = 1.0f;
+
 void setVoicePitch(Voice& v) {
   float base = noteInc[v.note];
-  float mul  = powf(2.0f, detuneCents / 1200.0f);
-  v.inc[0] = (uint32_t)(base / mul);
+  v.inc[0] = (uint32_t)(base / detuneMul);
   v.inc[1] = (uint32_t)base;
-  v.inc[2] = (uint32_t)(base * mul);
+  v.inc[2] = (uint32_t)(base * detuneMul);
 }
 
 void setAttack(float f) {                        // A1
@@ -206,6 +216,7 @@ void setBrightness(float f) {                    // A3
 
 void setDetune(float f) {                        // A4
   detuneCents = f * f * DETUNE_MAX_CENTS;        // squared: fine control when narrow
+  detuneMul   = powf(2.0f, detuneCents / 1200.0f);
   // Live under the hand: 32-bit aligned writes, atomic on this core.
   for (int i = 0; i < NUM_VOICES; i++)
     if (voices[i].state) setVoicePitch(voices[i]);
@@ -273,6 +284,7 @@ void updateLed() {
   bool down = false;
   for (int i = 0; i < NUM_VOICES; i++)
     if (voices[i].state == 1) { down = true; break; }
+
   static bool lit = false;
   if (down != lit) { lit = down; digitalWrite(PIN_KEY_LED, lit); }
 }
