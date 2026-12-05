@@ -124,7 +124,10 @@ volatile bool    organMode = false;
 volatile int     oscCount  = 4;
 volatile int     maxVoices = 6;
 volatile int32_t oscTrim   = 192;
-const    int32_t ORGAN_TRIM = 560;   // matched by RMS, not peak. Tune by ear.
+// Set by ear against the synth. 560 was the RMS calculation and it came out
+// 25% hot -- a single coherent rank peaks harder than four detuned saws whose
+// peaks rarely line up, which the RMS figure does not capture.
+const    int32_t ORGAN_TRIM = 420;
 
 // Slow independent wander per oscillator slot. Rates are deliberately
 // unrelated so the pattern never repeats.
