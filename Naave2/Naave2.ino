@@ -7,13 +7,23 @@
     A3        BRIGHTNESS  2-pole lowpass over the whole ensemble
     A4        DETUNE      unison <-> wide. The ensemble character
     A5        MASTER VOLUME
-    D8        toggle -- read and debounced, NOT YET ASSIGNED
+    D8        ENSEMBLE. Up = 8 voices x 3 oscillators (plays chords).
+              Down = 4 voices x 6 oscillators (huge, but 4 notes).
+              24 oscillators either way -- the same budget, spent
+              differently. Measured at 78% of the ISR.
     D13       LED, lit while any key is down
     D0 / RX   MIDI in, 31250 baud, via 6N138 optocoupler
     D1 / TX   MIDI thru, every byte echoed (Thru::Full), so the module
               daisy-chains. Acts on channel 3 only, passes all 16.
 
-  8 voices, 3 detuned sawtooth oscillators each = 24 oscillators.
+  24 sawtooth oscillators, split either 8x3 or 4x6 by the D8 toggle.
+
+  THE BUDGET, MEASURED NOT GUESSED
+    At 32.768 kHz there are 1464 cycles per sample. The fixed cost -- filter,
+    soft clip, DAC write, ISR entry -- is 358. Each oscillator is about 33.
+    24 oscillators lands at 1154 cycles, 78%, leaving loop() enough to
+    service MIDI and the pots. The ceiling is near 30, so this is close to
+    the roof: more thickness has to come from fewer notes, not more CPU.
 
   WHY NOT MOZZI
     Mozzi runs on this board and targets the same A0 DAC, but its Oscil is
@@ -61,7 +71,7 @@ MIDI_CREATE_INSTANCE(HardwareSerial, Serial1, MIDI);
 
 const uint32_t SR         = 32768;
 const int      NUM_VOICES = 8;
-const int      OSC_PER_V  = 3;
+const int      OSC_MAX    = 6;    // array size; oscCount picks 3 or 6
 const int      TBL        = SAW_TBL;
 const int      LEVELS     = SAW_LEVELS;
 const uint32_t ENV_MAX    = 1UL << 24;
@@ -73,8 +83,8 @@ uint8_t  noteLevel[128];
 uint32_t attackStep, releaseK;
 
 struct Voice {
-  uint32_t phase[OSC_PER_V];
-  uint32_t inc[OSC_PER_V];
+  uint32_t phase[OSC_MAX];
+  uint32_t inc[OSC_MAX];
   volatile uint32_t env;          // Q24
   volatile uint8_t  state;        // 0 idle, 1 on, 2 release
   const int16_t* tbl;
@@ -90,6 +100,18 @@ volatile int32_t masterVol = 0;
 volatile int32_t lpK       = 65536;    // 65536 == wide open
 float detuneCents = 8.0f;
 
+// D8 ensemble mode. oscShift keeps a single note the same loudness in both:
+// six oscillators are twice three, so fat mode halves on the way into the mix.
+volatile int oscCount  = 3;
+volatile int maxVoices = NUM_VOICES;
+volatile int oscShift  = 8;
+
+// Detune multiplier per oscillator, recomputed when A4 moves. Spread is
+// symmetric about the note, widest pair at the full knob value.
+float oscMul[OSC_MAX] = { 1, 1, 1, 1, 1, 1 };
+const float SPREAD3[3] = { -1.0f, 0.0f, 1.0f };
+const float SPREAD6[6] = { -1.0f, -0.6f, -0.2f, 0.2f, 0.6f, 1.0f };
+
 // ISR-only filter state
 int32_t lp1 = 0, lp2 = 0;
 
@@ -101,7 +123,6 @@ uint8_t potTurn = 0;
 
 struct Toggle { uint8_t pin; bool committed, pending; uint32_t since; };
 Toggle sw;
-bool toggleOn = false;                 // D8, nothing reads this yet
 
 // ------------------------------ audio ISR --------------------------------
 static inline int32_t lookup(const int16_t* t, uint32_t p) {
@@ -127,6 +148,8 @@ FspTimer audioTimer;
 
 void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
   int32_t mix = 0;
+  const int nOsc  = oscCount;     // one volatile read, not one per oscillator
+  const int shift = oscShift;
 
   for (int i = 0; i < NUM_VOICES; i++) {
     Voice& v = voices[i];
@@ -142,14 +165,14 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
     v.env = e;
 
     int32_t s = 0;
-    for (int o = 0; o < OSC_PER_V; o++) {
+    for (int o = 0; o < nOsc; o++) {
       v.phase[o] += v.inc[o];
       s += lookup(v.tbl, v.phase[o]);
     }
-    // env is 0..256, so >>8 is unity. The three oscillators are DETUNED --
-    // they drift in and out of phase rather than stacking, so their peak is
-    // nowhere near 3x and dividing for it only threw away 12 dB.
-    mix += (s * (int32_t)(e >> 16)) >> 8;
+    // env is 0..256, so >>8 is unity. The oscillators are DETUNED -- they
+    // drift in and out of phase rather than stacking, so their peak is
+    // nowhere near Nx and dividing for it only throws away level.
+    mix += (s * (int32_t)(e >> 16)) >> shift;
   }
 
   // A3 brightness: two cascaded one-poles, 12 dB/oct. No resonance, which is
@@ -184,16 +207,40 @@ void buildTables() {
 }
 
 // ------------------------------ parameters -------------------------------
-// detuneMul is precomputed: setVoicePitch() runs inside noInterrupts() in
-// noteOn(), and a powf() there stalls the audio ISR for every note. Exactly
-// the bug that was in Naave's pitch bend.
-float detuneMul = 1.0f;
-
 void setVoicePitch(Voice& v) {
   float base = noteInc[v.note];
-  v.inc[0] = (uint32_t)(base / detuneMul);
-  v.inc[1] = (uint32_t)base;
-  v.inc[2] = (uint32_t)(base * detuneMul);
+  for (int o = 0; o < oscCount; o++) v.inc[o] = (uint32_t)(base * oscMul[o]);
+}
+
+// Recompute the per-oscillator detune multipliers. powf() belongs here, in
+// loop(), and never in noteOn() -- that runs inside noInterrupts().
+void refreshDetune() {
+  const float* spread = (oscCount == 3) ? SPREAD3 : SPREAD6;
+  for (int o = 0; o < oscCount; o++)
+    oscMul[o] = powf(2.0f, (spread[o] * detuneCents) / 1200.0f);
+  for (int i = 0; i < NUM_VOICES; i++)
+    if (voices[i].state) setVoicePitch(voices[i]);
+}
+
+void setEnsemble(bool fat) {
+  if ((oscCount == 6) == fat) return;
+  allOff(false);                                 // release, never mute
+
+  // Every increment for the NEW count is filled before oscCount is
+  // published, so the ISR can never read six oscillators while three of
+  // them still hold stale increments -- that would click on each flip.
+  const int n = fat ? 6 : 3;
+  const float* spread = fat ? SPREAD6 : SPREAD3;
+  for (int o = 0; o < n; o++)
+    oscMul[o] = powf(2.0f, (spread[o] * detuneCents) / 1200.0f);
+  for (int i = 0; i < NUM_VOICES; i++) {
+    float base = noteInc[voices[i].note];
+    for (int o = 0; o < n; o++) voices[i].inc[o] = (uint32_t)(base * oscMul[o]);
+  }
+
+  maxVoices = fat ? 4 : NUM_VOICES;
+  oscShift  = fat ? 9 : 8;
+  oscCount  = n;                                 // published last
 }
 
 void setAttack(float f) {                        // A1
@@ -216,10 +263,7 @@ void setBrightness(float f) {                    // A3
 
 void setDetune(float f) {                        // A4
   detuneCents = f * f * DETUNE_MAX_CENTS;        // squared: fine control when narrow
-  detuneMul   = powf(2.0f, detuneCents / 1200.0f);
-  // Live under the hand: 32-bit aligned writes, atomic on this core.
-  for (int i = 0; i < NUM_VOICES; i++)
-    if (voices[i].state) setVoicePitch(voices[i]);
+  refreshDetune();                               // live under the hand
 }
 
 void setVolume(float f) {                        // A5
@@ -271,9 +315,9 @@ bool pollToggle(Toggle& t, uint32_t now) {
 
 void initToggle() {
   pinMode(PIN_TOGGLE, INPUT_PULLUP);
-  bool p = digitalRead(PIN_TOGGLE) == HIGH;      // unwired reads HIGH
+  bool p = digitalRead(PIN_TOGGLE) == HIGH;      // unwired reads HIGH == thin
   sw = { PIN_TOGGLE, p, p, 0 };
-  toggleOn = !p;
+  setEnsemble(!p);
 }
 
 // ------------------------------ key LED ----------------------------------
@@ -291,20 +335,21 @@ void updateLed() {
 
 // ------------------------------ voices -----------------------------------
 void noteOn(uint8_t note) {
+  const int nv = maxVoices;                       // 8 thin, 4 fat
   int pick = -1;
-  for (int i = 0; i < NUM_VOICES; i++)            // same note -> reuse
+  for (int i = 0; i < nv; i++)                    // same note -> reuse
     if (voices[i].state && voices[i].note == note) { pick = i; break; }
   if (pick < 0)
-    for (int i = 0; i < NUM_VOICES; i++)          // free voice
+    for (int i = 0; i < nv; i++)                  // free voice
       if (!voices[i].state) { pick = i; break; }
   if (pick < 0) {                                 // quietest releasing voice
     uint32_t best = 0xFFFFFFFF;
-    for (int i = 0; i < NUM_VOICES; i++)
+    for (int i = 0; i < nv; i++)
       if (voices[i].state == 2 && voices[i].env < best) { best = voices[i].env; pick = i; }
   }
   if (pick < 0) {                                 // oldest voice
     uint32_t oldest = 0xFFFFFFFF;
-    for (int i = 0; i < NUM_VOICES; i++)
+    for (int i = 0; i < nv; i++)
       if (voices[i].age < oldest) { oldest = voices[i].age; pick = i; }
   }
 
@@ -315,9 +360,9 @@ void noteOn(uint8_t note) {
   v.tbl  = saw[noteLevel[note]];
   setVoicePitch(v);
   if (fresh) {
-    // Stagger the starting phases. Three oscillators starting together give
-    // one loud transient spike before the detuning pulls them apart.
-    for (int o = 0; o < OSC_PER_V; o++) v.phase[o] = (uint32_t)o << 30;
+    // Stagger the starting phases. Oscillators starting together give one
+    // loud transient spike before the detuning pulls them apart.
+    for (int o = 0; o < oscCount; o++) v.phase[o] = (uint32_t)o * (0xFFFFFFFFu / oscCount);
     v.env = 0;
   }
   v.age   = ++voiceCounter;
@@ -390,7 +435,7 @@ void setup() {
 void loop() {
   MIDI.read();                                   // parses, dispatches, and thrus
   uint32_t now = millis();
-  if (pollToggle(sw, now)) toggleOn = !sw.committed;   // nothing reads it yet
+  if (pollToggle(sw, now)) setEnsemble(!sw.committed); // LOW == fat
   pollPots();
   updateLed();
 }

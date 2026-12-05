@@ -3,7 +3,8 @@
 Sawtooth string ensemble. Same hardware as [Naave](../README.md), which is a
 finished instrument and is not touched by anything here.
 
-8 voices × 3 detuned sawtooth oscillators = **24 oscillators**.
+**24 detuned sawtooth oscillators**, split either way by the `D8` toggle:
+8 voices × 3, or 4 voices × 6.
 
 | Pin | | |
 |---|---|---|
@@ -13,7 +14,7 @@ finished instrument and is not touched by anything here.
 | `A3` | **Brightness** | 180 Hz ↔ 12 kHz, 2-pole lowpass over the whole ensemble |
 | `A4` | **Detune** | unison ↔ ±22 cents. The ensemble character |
 | `A5` | Master volume | |
-| `D8` | toggle | read and debounced, **not assigned** |
+| `D8` | **Ensemble** | up = 8 voices × 3 osc · down = 4 voices × 6 osc |
 | `D13` | LED | lit while any key is down |
 | `D0`/`RX` | MIDI in | 31250 baud |
 | `D1`/`TX` | MIDI thru | `Thru::Full` — all 16 channels pass |
@@ -55,13 +56,36 @@ That runs the real generator — not a copy — and asserts each level falls as
 1/n, has its top harmonic present and the next one absent, carries no DC, and
 that no note from MIDI 21–108 aliases.
 
+## The budget, measured
+
+At 32.768 kHz there are **1464 cycles per sample**. Measured on hardware with
+the Cortex-M4 cycle counter:
+
+| | cycles | |
+|---|---|---|
+| Fixed — filter, soft clip, DAC write, ISR entry | 358 | 24% |
+| 24 oscillators + 8 envelopes | 796 | 54% |
+| **Total** | **1154** | **78%** |
+
+That's **~33 cycles per oscillator**. Leaving `loop()` enough to service MIDI
+and the pots puts the ceiling near **30 oscillators**, so 24 is close to the
+roof rather than the floor.
+
+Which is why `D8` trades rather than adds. 8×3 and 4×6 are both 24
+oscillators — the same budget spent differently. Thin plays chords; fat is
+twice the thickness per note and four notes to play it with.
+
+Switching releases everything rather than muting, and fills every increment
+for the new count before publishing it, so the ISR never reads six
+oscillators while three still hold stale increments.
+
 ## Still open
 
-- **`D8`** does nothing. Debounced into `toggleOn`, waiting for a job.
-- **Detune on `A4`** is my choice, not yours. Resonance or oscillator count
-  are the alternatives if it doesn't feel right.
+- **Detune on `A4`** was my choice, not yours.
 - The filter has **no resonance** — cheaper, and closer to how real string
   machines filtered.
+- More thickness now needs either a lower sample rate (costs top end, which
+  is the part you liked) or a faster inner loop.
 
 ## Build
 
