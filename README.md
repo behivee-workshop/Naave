@@ -30,8 +30,10 @@ manners.
 | `D0` / `RX` | MIDI in | 31250 baud, via a 6N138 optocoupler |
 | `D1` / `TX` | MIDI thru | every byte echoed, all 16 channels |
 
-Pots are 10 kΩ linear between 3.3 V and GND, wiper to the pin. Both envelope
-sweeps are exponential, so the knobs feel even rather than crowded at one end.
+Pots are 10 kΩ linear between **5 V** and GND, wiper to the pin. The sketch
+leaves the ADC on its default reference, which on the Minima is AVCC — 5 V —
+so a 5 V pot uses the full sweep. Both envelope ranges are exponential, so the
+knobs feel even rather than crowded at one end.
 
 MIDI implementation: Note On/Off, plus **CC120** / **CC123** for panic if a
 note ever sticks while you're testing.
