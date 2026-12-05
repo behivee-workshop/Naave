@@ -3,9 +3,10 @@
 Sawtooth string ensemble. Same hardware as [Naave](../README.md), which is a
 finished instrument and is not touched by anything here.
 
-**24 detuned sawtooth oscillators**, split either way by the `D8` toggle:
-6 voices × 4, or 4 voices × 6. Each oscillator slowly drifts out of tune on
-its own cycle, which is most of what separates an ensemble from a stack.
+Two instruments on one switch. `D8` **closed/active** is the saw synth —
+6 voices × 4 detuned oscillators, each slowly drifting out of tune on its own
+cycle. `D8` **open** is a pipe organ — 8 voices, single rank, Naave's stop
+list with no pad underneath.
 
 | Pin | | |
 |---|---|---|
@@ -13,9 +14,9 @@ its own cycle, which is most of what separates an ensemble from a stack.
 | `A1` | **Attack** | 2 ms ↔ 3 s |
 | `A2` | **Release** | 30 ms ↔ 4 s time constant — the fade after note off |
 | `A3` | **Brightness** | 180 Hz ↔ 12 kHz, 2-pole lowpass over the whole ensemble |
-| `A4` | **Detune** | unison ↔ ±22 cents. The ensemble character |
+| `A4` | **Detune** | unison ↔ ±22 cents. **Synth only** — the organ has nothing to detune against |
 | `A5` | Master volume | |
-| `D8` | **Ensemble** | up = 6 voices × 4 osc · down = 4 voices × 6 osc |
+| `D8` | **Voice** | closed = saw synth (6 × 4 osc) · open = organ (8 voices, 1 rank) |
 | `D13` | LED | lit while any key is down |
 | `D0`/`RX` | MIDI in | 31250 baud |
 | `D1`/`TX` | MIDI thru | `Thru::Full` — all 16 channels pass |
@@ -70,8 +71,8 @@ the Cortex-M4 cycle counter, after optimising the oscillator loop:
 
 | Mode | | cycles | |
 |---|---|---:|---:|
-| Thin | 6 voices × 4 osc | 1088 | **74%** |
-| Fat | 4 voices × 6 osc | ~1030 | **70%** |
+| Saw synth | 6 voices × 4 osc = 24 | 1088 | **74%** |
+| Organ | 8 voices × 1 osc = 8 | ~775 | **~53%** |
 
 ### Headroom is the point
 
@@ -93,15 +94,20 @@ So the ceiling is ~30 oscillators and we run 24.
 - **Every phase advanced before any lookup**, so the loads issue back to
   back instead of each waiting on its own add.
 
-## Is 24 enough for "18 oscillators"?
+## The organ side
 
-Yes, with room over. The Arturia patch that started this is 18 oscillators
-for the whole sound. In fat mode a **three-note chord is exactly 18**, and a
-four-note chord is 24.
+Additive, the same stop list as Naave — 16′ · 8′ · 5⅓′ · 4′ · 2⅔′ · 2′ ·
+1⅗′ · 1⅓′ · 1′ — and like Naave the table fundamental is the **16′ pitch**,
+half the played note, so harmonic 2 is the key you pressed.
 
-Beyond about six oscillators per note, more of them adds very little — what
-makes a stack sound massive is the **detune spread** (`A4`) and the drift
-below, not the count.
+Single rank, no celeste: this is Naave with the pad taken out. Which is why
+`A4` does nothing here — there's no second rank to beat against.
+
+Three mipmap levels (16, 8, 4 harmonics) rather than the saw's eight, because
+the registration tops out at the 16th harmonic.
+
+One rank per voice is cheap enough to afford **8 voices** against the synth's
+6, which suits an organ — you play more notes at once on one.
 
 ## Drift
 

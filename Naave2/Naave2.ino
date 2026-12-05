@@ -7,10 +7,10 @@
     A3        BRIGHTNESS  2-pole lowpass over the whole ensemble
     A4        DETUNE      unison <-> wide. The ensemble character
     A5        MASTER VOLUME
-    D8        ENSEMBLE. Up = 6 voices x 4 oscillators (plays chords).
-              Down = 4 voices x 6 oscillators (huge, but 4 notes).
-              24 oscillators either way -- the same budget, spent
-              differently.
+    D8        VOICE. Closed/active = SAW SYNTH, 6 voices x 4 detuned
+              oscillators. Open = ORGAN, 8 voices, single rank, the Naave
+              stop list with no pad under it. A4 only does something on
+              the synth -- the organ has nothing to detune against.
     D13       LED, lit while any key is down
     D0 / RX   MIDI in, 31250 baud, via 6N138 optocoupler
     D1 / TX   MIDI thru, every byte echoed (Thru::Full), so the module
@@ -83,14 +83,16 @@ const uint32_t SW_DEBOUNCE_MS = 25;
 MIDI_CREATE_INSTANCE(HardwareSerial, Serial1, MIDI);
 
 const uint32_t SR         = 32768;
-const int      NUM_VOICES = 6;
+const int      NUM_VOICES = 8;   // organ uses all 8; the synth caps at 6
 const int      OSC_MAX    = 6;    // array size; oscCount picks 3 or 6
 const int      TBL        = SAW_TBL;
 const int      LEVELS     = SAW_LEVELS;
 const uint32_t ENV_MAX    = 1UL << 24;
 const uint32_t ENV_OFF    = 1UL << 12;
 
-int16_t  saw[LEVELS][SAW_STRIDE]; // 8 KB, the only large allocation
+int16_t  saw[LEVELS][SAW_STRIDE];       // 8 KB
+int16_t  organ[ORG_LEVELS][SAW_STRIDE]; // 3 KB
+uint8_t  organLevel[128];
 uint32_t noteInc[128];
 uint8_t  noteLevel[128];
 uint32_t attackStep, releaseK;
@@ -116,9 +118,13 @@ float detuneCents = 8.0f;
 // D8 ensemble mode. oscTrim is 768/oscCount, which holds a single note at
 // the same loudness whatever the count -- so the switch reads as thickness
 // rather than volume.
+// D8 voice mode. oscTrim holds a single note at a comparable loudness
+// across modes, so the switch reads as a change of instrument, not level.
+volatile bool    organMode = false;
 volatile int     oscCount  = 4;
-volatile int     maxVoices = NUM_VOICES;
+volatile int     maxVoices = 6;
 volatile int32_t oscTrim   = 192;
+const    int32_t ORGAN_TRIM = 560;   // matched by RMS, not peak. Tune by ear.
 
 // Slow independent wander per oscillator slot. Rates are deliberately
 // unrelated so the pattern never repeats.
@@ -193,7 +199,10 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
     uint32_t* ph = v.phase;
     const uint32_t* ic = v.inc;
     int32_t s;
-    if (nOsc == 4) {
+    if (nOsc == 1) {                             // organ: one rank
+      ph[0] += ic[0];
+      s = lookup(t, ph[0]);
+    } else if (nOsc == 4) {
       ph[0] += ic[0]; ph[1] += ic[1]; ph[2] += ic[2]; ph[3] += ic[3];
       s = lookup(t, ph[0]) + lookup(t, ph[1])
         + lookup(t, ph[2]) + lookup(t, ph[3]);
@@ -232,16 +241,22 @@ void buildTables() {
   static int16_t sine[TBL];
   static int32_t acc[TBL];
   buildSawTables(saw, sine, acc);
+  buildOrganTables(organ, sine);
 
   for (int n = 0; n < 128; n++) {
     float f = 440.0f * powf(2.0f, (n - 69) / 12.0f);
     noteInc[n]   = (uint32_t)(f * 4294967296.0f / SR);
-    noteLevel[n] = (uint8_t)sawLevelForFreq(f, (float)SR);
+    noteLevel[n]  = (uint8_t)sawLevelForFreq(f, (float)SR);
+    organLevel[n] = (uint8_t)organLevelForFreq(f, (float)SR);
   }
 }
 
 // ------------------------------ parameters -------------------------------
 void setVoicePitch(Voice& v) {
+  if (organMode) {
+    v.inc[0] = noteInc[v.note] >> 1;             // table fundamental = 16'
+    return;
+  }
   float base = noteInc[v.note];
   for (int o = 0; o < oscCount; o++) v.inc[o] = (uint32_t)(base * oscMul[o]);
 }
@@ -250,6 +265,7 @@ void setVoicePitch(Voice& v) {
 // belongs here, in loop(), and never in noteOn() -- that runs inside
 // noInterrupts(), where it would stall the audio ISR on every note.
 void refreshDetune() {
+  if (organMode) return;                         // nothing to detune against
   const float* spread = (oscCount == 4) ? SPREAD4 : SPREAD6;
   for (int o = 0; o < oscCount; o++) {
     float cents = spread[o] * detuneCents + sinf(driftPhase[o]) * DRIFT_CENTS;
@@ -259,28 +275,34 @@ void refreshDetune() {
     if (voices[i].state) setVoicePitch(voices[i]);
 }
 
-void setEnsemble(bool fat) {
-  if ((oscCount == 6) == fat) return;
-
+void setMode(bool organ) {
+  if (organ == organMode && oscCount != 0) return;
   allOff(false);                                 // release, never mute
 
-  // Every increment for the NEW count is filled before oscCount is
-  // published, so the ISR can never read six oscillators while three of
-  // them still hold stale increments -- that would click on each flip.
-  const int n = fat ? 6 : 4;
-  const float* spread = fat ? SPREAD6 : SPREAD4;
-  for (int o = 0; o < n; o++) {
-    float cents = spread[o] * detuneCents + sinf(driftPhase[o]) * DRIFT_CENTS;
-    oscMul[o] = powf(2.0f, cents / 1200.0f);
+  // Everything the ISR will need is written BEFORE oscCount is published,
+  // so it can never read a count whose increments have not caught up --
+  // that would click on every flip.
+  if (organ) {
+    for (int i = 0; i < NUM_VOICES; i++)
+      voices[i].inc[0] = noteInc[voices[i].note] >> 1;
+    organMode = true;
+    maxVoices = NUM_VOICES;                      // 8: one rank each is cheap
+    oscTrim   = ORGAN_TRIM;
+    oscCount  = 1;                               // published last
+  } else {
+    for (int o = 0; o < 4; o++) {
+      float cents = SPREAD4[o] * detuneCents + sinf(driftPhase[o]) * DRIFT_CENTS;
+      oscMul[o] = powf(2.0f, cents / 1200.0f);
+    }
+    for (int i = 0; i < NUM_VOICES; i++) {
+      float base = noteInc[voices[i].note];
+      for (int o = 0; o < 4; o++) voices[i].inc[o] = (uint32_t)(base * oscMul[o]);
+    }
+    organMode = false;
+    maxVoices = 6;
+    oscTrim   = 192;
+    oscCount  = 4;                               // published last
   }
-  for (int i = 0; i < NUM_VOICES; i++) {
-    float base = noteInc[voices[i].note];
-    for (int o = 0; o < n; o++) voices[i].inc[o] = (uint32_t)(base * oscMul[o]);
-  }
-
-  maxVoices = fat ? 4 : NUM_VOICES;
-  oscTrim   = 768 / n;                           // equal loudness per note
-  oscCount  = n;                                 // published last
 }
 
 void setAttack(float f) {                        // A1
@@ -355,9 +377,10 @@ bool pollToggle(Toggle& t, uint32_t now) {
 
 void initToggle() {
   pinMode(PIN_TOGGLE, INPUT_PULLUP);
-  bool p = digitalRead(PIN_TOGGLE) == HIGH;      // unwired reads HIGH == thin
+  bool p = digitalRead(PIN_TOGGLE) == HIGH;      // unwired/open reads HIGH
   sw = { PIN_TOGGLE, p, p, 0 };
-  setEnsemble(!p);
+  oscCount = 0;                                  // force setMode to act
+  setMode(p);                                    // open == organ
 }
 
 // ------------------------------ key LED ----------------------------------
@@ -397,7 +420,7 @@ void noteOn(uint8_t note) {
   noInterrupts();
   bool fresh = (v.state == 0) || (v.note != note);
   v.note = note;
-  v.tbl  = saw[noteLevel[note]];
+  v.tbl  = organMode ? organ[organLevel[note]] : saw[noteLevel[note]];
   setVoicePitch(v);
   if (fresh) {
     // Stagger the starting phases. Oscillators starting together give one
@@ -475,7 +498,7 @@ void setup() {
 void loop() {
   MIDI.read();                                   // parses, dispatches, and thrus
   uint32_t now = millis();
-  if (pollToggle(sw, now)) setEnsemble(!sw.committed); // LOW == fat
+  if (pollToggle(sw, now)) setMode(sw.committed);      // HIGH/open == organ
   pollPots();
   updateLed();
 

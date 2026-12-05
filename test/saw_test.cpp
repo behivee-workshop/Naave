@@ -58,6 +58,35 @@ int main(void) {
     assert(above < 0.5 && "content above the band limit -- will alias");
   }
 
+  // ---- organ tables ----
+  static int16_t org[ORG_LEVELS][SAW_STRIDE];
+  buildOrganTables(org, sine);
+  for (int l = 0; l < ORG_LEVELS; l++) {
+    int32_t peak = 0;
+    for (int i = 0; i < SAW_TBL; i++) {
+      int32_t m = org[l][i] < 0 ? -org[l][i] : org[l][i];
+      if (m > peak) peak = m;
+    }
+    int top = ORG_MAX_H[l];
+    double atTop = harmonic(org[l], top);
+    double above = harmonic(org[l], top + 1);
+    double h2    = harmonic(org[l], 2);          // the 8', loudest stop
+    printf("  organ %d  maxH %2d  peak %5d  8' %7.1f  at top %7.2f  above %6.3f\n",
+           l, top, peak, h2, atTop, above);
+    assert(peak > 14000 && peak <= 15100 && "organ level unfilled or badly scaled");
+    assert(org[l][SAW_TBL] == org[l][0] && "organ guard entry missing");
+    // The 8' is the loudest stop in the registration, so harmonic 2 leads.
+    assert(h2 > harmonic(org[l], 1) && "8' should be louder than the 16'");
+    // Band-limited to its stop list: nothing above the top harmonic.
+    assert(above < 0.5 && "organ content above its band limit");
+  }
+  for (int n = 21; n <= 108; n++) {
+    float f = 440.0f * powf(2.0f, (n - 69) / 12.0f);
+    int l = organLevelForFreq(f, SR);
+    assert(ORG_MAX_H[l] * f * 0.5f < SR * 0.5f && "organ aliases at this pitch");
+  }
+  printf("  organ tables: band-limited, 8' leads, no aliasing MIDI 21..108\n");
+
   // The point of the mipmaps: no note on a keyboard may alias.
   for (int n = 21; n <= 108; n++) {
     float f = 440.0f * powf(2.0f, (n - 69) / 12.0f);
