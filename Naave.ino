@@ -14,7 +14,7 @@
     D13       LED, lit while any key is down
     D0 / RX   MIDI in, 31250 baud, via 6N138 optocoupler
     D1 / TX   MIDI thru, every byte echoed (Thru::Full), so the module
-              daisy-chains. Acts on channel 3 only, passes all 16.
+              daisy-chains. Acts on channel 4 only, passes all 16.
 
   24 sawtooth oscillators, split either 6x4 or 4x6 by the D8 toggle.
 
@@ -61,7 +61,7 @@
 #include "env.h"            // envRateK / envDecay, proved by test/env_test.cpp
 
 // ------------------------- user settings ---------------------------------
-#define MIDI_CHANNEL        3     // 1..16
+#define MIDI_CHANNEL        4     // 1..16
 #define STARTUP_TEST_CHORD  1
 
 // Pot sweeps. Both envelope times are exponential so the knob feels even.
@@ -444,7 +444,7 @@ void allOff(bool hard) {
 // ------------------------------ MIDI -------------------------------------
 // The library handles running status, sysex and realtime, and its Thru::Full
 // echo is independent of the input channel filter -- so the organ acts on
-// channel 3 while all 16 pass to TX for the next module in the chain.
+// channel 4 while all 16 pass to TX for the next module in the chain.
 void onNoteOn(byte, byte note, byte velocity) {
   if (velocity) noteOn(note); else noteOff(note);   // vel 0 == note off
 }

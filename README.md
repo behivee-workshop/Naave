@@ -11,7 +11,7 @@ Two instruments share the switch:
 - **Pipe organ** — 8 voices, single rank, full stop list
   16′ · 8′ · 5⅓′ · 4′ · 2⅔′ · 2′ · 1⅗′ · 1⅓′ · 1′.
 
-It listens on **MIDI channel 3** and passes every byte straight through, so it
+It listens on **MIDI channel 4** and passes every byte straight through, so it
 daisy-chains in the middle of a chain. Velocity is ignored on purpose — organ
 manners.
 
