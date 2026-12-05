@@ -4,7 +4,8 @@ Sawtooth string ensemble. Same hardware as [Naave](../README.md), which is a
 finished instrument and is not touched by anything here.
 
 **24 detuned sawtooth oscillators**, split either way by the `D8` toggle:
-8 voices × 3, or 4 voices × 6.
+6 voices × 4, or 4 voices × 6. Each oscillator slowly drifts out of tune on
+its own cycle, which is most of what separates an ensemble from a stack.
 
 | Pin | | |
 |---|---|---|
@@ -14,7 +15,7 @@ finished instrument and is not touched by anything here.
 | `A3` | **Brightness** | 180 Hz ↔ 12 kHz, 2-pole lowpass over the whole ensemble |
 | `A4` | **Detune** | unison ↔ ±22 cents. The ensemble character |
 | `A5` | Master volume | |
-| `D8` | **Ensemble** | up = 8 voices × 3 osc · down = 4 voices × 6 osc |
+| `D8` | **Ensemble** | up = 6 voices × 4 osc · down = 4 voices × 6 osc |
 | `D13` | LED | lit while any key is down |
 | `D0`/`RX` | MIDI in | 31250 baud |
 | `D1`/`TX` | MIDI thru | `Thru::Full` — all 16 channels pass |
@@ -59,33 +60,49 @@ that no note from MIDI 21–108 aliases.
 ## The budget, measured
 
 At 32.768 kHz there are **1464 cycles per sample**. Measured on hardware with
-the Cortex-M4 cycle counter:
+the Cortex-M4 cycle counter, across both modes:
 
-| | cycles | |
-|---|---|---|
-| Fixed — filter, soft clip, DAC write, ISR entry | 358 | 24% |
-| 24 oscillators + 8 envelopes | 796 | 54% |
-| **Total** | **1154** | **78%** |
+| | |
+|---|---:|
+| Fixed — filter, soft clip, DAC write, ISR entry | 358 |
+| Per oscillator | ~30 |
+| Per voice envelope | ~29 |
 
-That's **~33 cycles per oscillator**. Leaving `loop()` enough to service MIDI
-and the pots puts the ceiling near **30 oscillators**, so 24 is close to the
-roof rather than the floor.
+| Mode | | cycles | |
+|---|---|---:|---:|
+| Thin | 6 voices × 4 osc | 1244 | **84%** |
+| Fat | 4 voices × 6 osc | 1186 | **81%** |
 
-Which is why `D8` trades rather than adds. 8×3 and 4×6 are both 24
-oscillators — the same budget spent differently. Thin plays chords; fat is
-twice the thickness per note and four notes to play it with.
+**24 oscillators is the ceiling.** A fifth oscillator at 6 voices would be 30
+oscillators ≈ 97%, which starves `loop()` — and a starved `loop()` means no
+MIDI and no pots, because both are serviced there.
 
-Switching releases everything rather than muting, and fills every increment
-for the new count before publishing it, so the ISR never reads six
-oscillators while three still hold stale increments.
+Which is why `D8` trades rather than adds: 6×4 and 4×6 are the same 24
+oscillators spent differently. `oscTrim` is `768/oscCount`, so a single note
+is equally loud either way and the switch reads as thickness, not volume.
+
+Switching releases rather than mutes, and fills every increment for the new
+count before publishing it, so the ISR never reads six oscillators while
+three still hold stale increments.
+
+## Drift
+
+Each oscillator slot wanders ±1.6 cents on its own slow cycle — rates of
+0.071 to 0.197 Hz, deliberately unrelated so the pattern never repeats.
+Static detune is most of what makes a stacked saw sound synthetic; a real
+ensemble is never quite in tune with itself.
+
+It costs **nothing** in the ISR. The increments are recomputed in `loop()`
+every 15 ms, which is far finer than a 0.07 Hz wander needs.
 
 ## Still open
 
 - **Detune on `A4`** was my choice, not yours.
 - The filter has **no resonance** — cheaper, and closer to how real string
   machines filtered.
-- More thickness now needs either a lower sample rate (costs top end, which
-  is the part you liked) or a faster inner loop.
+- More than 24 oscillators needs either a lower sample rate (costs the bright
+  top end) or a faster inner loop — ~30 cycles per oscillator has room in it,
+  but it's real work for an uncertain gain.
 
 ## Build
 

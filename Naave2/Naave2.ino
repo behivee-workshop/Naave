@@ -7,16 +7,23 @@
     A3        BRIGHTNESS  2-pole lowpass over the whole ensemble
     A4        DETUNE      unison <-> wide. The ensemble character
     A5        MASTER VOLUME
-    D8        ENSEMBLE. Up = 8 voices x 3 oscillators (plays chords).
+    D8        ENSEMBLE. Up = 6 voices x 4 oscillators (plays chords).
               Down = 4 voices x 6 oscillators (huge, but 4 notes).
               24 oscillators either way -- the same budget, spent
-              differently. Measured at 78% of the ISR.
+              differently.
     D13       LED, lit while any key is down
     D0 / RX   MIDI in, 31250 baud, via 6N138 optocoupler
     D1 / TX   MIDI thru, every byte echoed (Thru::Full), so the module
               daisy-chains. Acts on channel 3 only, passes all 16.
 
-  24 sawtooth oscillators, split either 8x3 or 4x6 by the D8 toggle.
+  24 sawtooth oscillators, split either 6x4 or 4x6 by the D8 toggle.
+
+  DRIFT
+    Each oscillator slot wanders a couple of cents on its own slow cycle,
+    all at incommensurate rates so they never line up. Static detune is
+    most of what makes a stacked saw sound synthetic; a real ensemble is
+    never quite in tune with itself. Costs nothing in the ISR -- the
+    increments are recomputed in loop() every 15 ms.
 
   THE BUDGET, MEASURED NOT GUESSED
     At 32.768 kHz there are 1464 cycles per sample. The fixed cost -- filter,
@@ -70,7 +77,7 @@ const uint32_t SW_DEBOUNCE_MS = 25;
 MIDI_CREATE_INSTANCE(HardwareSerial, Serial1, MIDI);
 
 const uint32_t SR         = 32768;
-const int      NUM_VOICES = 8;
+const int      NUM_VOICES = 6;
 const int      OSC_MAX    = 6;    // array size; oscCount picks 3 or 6
 const int      TBL        = SAW_TBL;
 const int      LEVELS     = SAW_LEVELS;
@@ -100,16 +107,23 @@ volatile int32_t masterVol = 0;
 volatile int32_t lpK       = 65536;    // 65536 == wide open
 float detuneCents = 8.0f;
 
-// D8 ensemble mode. oscShift keeps a single note the same loudness in both:
-// six oscillators are twice three, so fat mode halves on the way into the mix.
-volatile int oscCount  = 3;
-volatile int maxVoices = NUM_VOICES;
-volatile int oscShift  = 8;
+// D8 ensemble mode. oscTrim is 768/oscCount, which holds a single note at
+// the same loudness whatever the count -- so the switch reads as thickness
+// rather than volume.
+volatile int     oscCount  = 4;
+volatile int     maxVoices = NUM_VOICES;
+volatile int32_t oscTrim   = 192;
+
+// Slow independent wander per oscillator slot. Rates are deliberately
+// unrelated so the pattern never repeats.
+const float DRIFT_CENTS = 1.6f;
+const float DRIFT_HZ[OSC_MAX] = { 0.071f, 0.113f, 0.157f, 0.197f, 0.089f, 0.131f };
+float driftPhase[OSC_MAX] = { 0, 1.1f, 2.3f, 3.7f, 4.9f, 5.5f };
 
 // Detune multiplier per oscillator, recomputed when A4 moves. Spread is
 // symmetric about the note, widest pair at the full knob value.
 float oscMul[OSC_MAX] = { 1, 1, 1, 1, 1, 1 };
-const float SPREAD3[3] = { -1.0f, 0.0f, 1.0f };
+const float SPREAD4[4] = { -1.0f, -0.33f, 0.33f, 1.0f };
 const float SPREAD6[6] = { -1.0f, -0.6f, -0.2f, 0.2f, 0.6f, 1.0f };
 
 // ISR-only filter state
@@ -148,8 +162,8 @@ FspTimer audioTimer;
 
 void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
   int32_t mix = 0;
-  const int nOsc  = oscCount;     // one volatile read, not one per oscillator
-  const int shift = oscShift;
+  const int     nOsc = oscCount;  // one volatile read, not one per oscillator
+  const int32_t trim = oscTrim;
 
   for (int i = 0; i < NUM_VOICES; i++) {
     Voice& v = voices[i];
@@ -172,7 +186,7 @@ void audioISR(timer_callback_args_t __attribute__((unused)) *args) {
     // env is 0..256, so >>8 is unity. The oscillators are DETUNED -- they
     // drift in and out of phase rather than stacking, so their peak is
     // nowhere near Nx and dividing for it only throws away level.
-    mix += (s * (int32_t)(e >> 16)) >> shift;
+    mix += (((s * (int32_t)(e >> 16)) >> 8) * trim) >> 8;
   }
 
   // A3 brightness: two cascaded one-poles, 12 dB/oct. No resonance, which is
@@ -212,34 +226,40 @@ void setVoicePitch(Voice& v) {
   for (int o = 0; o < oscCount; o++) v.inc[o] = (uint32_t)(base * oscMul[o]);
 }
 
-// Recompute the per-oscillator detune multipliers. powf() belongs here, in
-// loop(), and never in noteOn() -- that runs inside noInterrupts().
+// Recompute the per-oscillator detune multipliers, spread plus drift. powf()
+// belongs here, in loop(), and never in noteOn() -- that runs inside
+// noInterrupts(), where it would stall the audio ISR on every note.
 void refreshDetune() {
-  const float* spread = (oscCount == 3) ? SPREAD3 : SPREAD6;
-  for (int o = 0; o < oscCount; o++)
-    oscMul[o] = powf(2.0f, (spread[o] * detuneCents) / 1200.0f);
+  const float* spread = (oscCount == 4) ? SPREAD4 : SPREAD6;
+  for (int o = 0; o < oscCount; o++) {
+    float cents = spread[o] * detuneCents + sinf(driftPhase[o]) * DRIFT_CENTS;
+    oscMul[o] = powf(2.0f, cents / 1200.0f);
+  }
   for (int i = 0; i < NUM_VOICES; i++)
     if (voices[i].state) setVoicePitch(voices[i]);
 }
 
 void setEnsemble(bool fat) {
   if ((oscCount == 6) == fat) return;
+
   allOff(false);                                 // release, never mute
 
   // Every increment for the NEW count is filled before oscCount is
   // published, so the ISR can never read six oscillators while three of
   // them still hold stale increments -- that would click on each flip.
-  const int n = fat ? 6 : 3;
-  const float* spread = fat ? SPREAD6 : SPREAD3;
-  for (int o = 0; o < n; o++)
-    oscMul[o] = powf(2.0f, (spread[o] * detuneCents) / 1200.0f);
+  const int n = fat ? 6 : 4;
+  const float* spread = fat ? SPREAD6 : SPREAD4;
+  for (int o = 0; o < n; o++) {
+    float cents = spread[o] * detuneCents + sinf(driftPhase[o]) * DRIFT_CENTS;
+    oscMul[o] = powf(2.0f, cents / 1200.0f);
+  }
   for (int i = 0; i < NUM_VOICES; i++) {
     float base = noteInc[voices[i].note];
     for (int o = 0; o < n; o++) voices[i].inc[o] = (uint32_t)(base * oscMul[o]);
   }
 
   maxVoices = fat ? 4 : NUM_VOICES;
-  oscShift  = fat ? 9 : 8;
+  oscTrim   = 768 / n;                           // equal loudness per note
   oscCount  = n;                                 // published last
 }
 
@@ -438,4 +458,17 @@ void loop() {
   if (pollToggle(sw, now)) setEnsemble(!sw.committed); // LOW == fat
   pollPots();
   updateLed();
+
+  // Advance the drift. 15 ms is far finer than a 0.07 Hz wander needs, and
+  // the whole job is a handful of powf() in loop() where they cost nothing.
+  static uint32_t lastDrift = 0;
+  if (now - lastDrift >= 15) {
+    float dt = (now - lastDrift) * 0.001f;
+    lastDrift = now;
+    for (int o = 0; o < OSC_MAX; o++) {
+      driftPhase[o] += 2.0f * PI * DRIFT_HZ[o] * dt;
+      if (driftPhase[o] > 2.0f * PI) driftPhase[o] -= 2.0f * PI;
+    }
+    refreshDetune();
+  }
 }
